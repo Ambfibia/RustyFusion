@@ -1,0 +1,17 @@
+[alias]
+# Combined login/shard server; database features remain selectable by the caller.
+dev = "run --package rusty_fusion --bin hybrid"
+release = "build --package rusty_fusion --bin hybrid --release"
+
+# Workspace verification, matching FFOneClient.
+check-all = "check --workspace --all-targets"
+test-all = "test --workspace --all-targets"
+
+[build]
+target-dir = "target"
+
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
+
+[term]
+color = "auto"
