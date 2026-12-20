@@ -245,8 +245,9 @@ fn accepted_cancel_and_missing_context_are_safe() {
 async fn repeated_completed_trades_survive_later_ticks_and_database_reload() {
     use crate::database::{open_test_sqlite, DbImpl};
     let (mut state, clients, mut a, mut b) = fixture();
-    std::fs::create_dir_all("target/bug039").unwrap();
-    let db = open_test_sqlite(&format!("target/bug039/repeated-{}.db", Uuid::new_v4())).await;
+    std::fs::create_dir_all("target/exchange-tests").unwrap();
+    let path = format!("target/exchange-tests/repeated-{}.db", Uuid::new_v4());
+    let db = open_test_sqlite(&path).await;
     let mut accounts = Vec::new();
     let traded = item();
     state.get_player_mut(1).unwrap().set_item(ItemLocation::Inven, 0, Some(traded)).unwrap();
@@ -258,7 +259,9 @@ async fn repeated_completed_trades_survive_later_ticks_and_database_reload() {
         accounts.push(account.id);
     }
     let started = std::time::SystemTime::now();
+    let shard = std::sync::Arc::new(tokio::sync::Mutex::new(state));
     for round in 0..16 {
+        let mut state = shard.lock().await;
         offer(&mut state, &clients, 2).unwrap();
         accept(&mut state, &clients).unwrap();
         let sender = if round % 2 == 0 { 1 } else { 2 };
@@ -273,11 +276,13 @@ async fn repeated_completed_trades_survive_later_ticks_and_database_reload() {
             &sP_CL2FE_REQ_PC_TRADE_CASH_REGISTER { iID_Request: sender, iID_From: 1, iID_To: 2, iCandy: 25 }).unwrap(),
             &ClientMap::new(sender as usize, &clients), &mut state).unwrap();
         drain(&mut a); drain(&mut b);
+        drop(state);
         // Alternate final confirmer; resolve must preserve caller/item orientation.
-        trade_confirm_with_db(&ClientMap::new(sender as usize, &clients), &mut state, &db).await.unwrap();
-        trade_confirm_with_db(&ClientMap::new((3 - sender) as usize, &clients), &mut state, &db).await.unwrap();
+        trade_confirm_with_db(&ClientMap::new(sender as usize, &clients), &shard, &db).await.unwrap();
+        trade_confirm_with_db(&ClientMap::new((3 - sender) as usize, &clients), &shard, &db).await.unwrap();
         assert_eq!(drain(&mut a).last().unwrap().id(), P_FE2CL_REP_PC_TRADE_CONFIRM_SUCC);
         assert_eq!(drain(&mut b).last().unwrap().id(), P_FE2CL_REP_PC_TRADE_CONFIRM_SUCC);
+        let mut state = shard.lock().await;
         assert!(state.ongoing_trades.is_empty());
         for id in [1, 2] {
             assert!(state.get_player(id).unwrap().trade_id.is_none());
@@ -293,6 +298,29 @@ async fn repeated_completed_trades_survive_later_ticks_and_database_reload() {
             assert_eq!(*loaded.get_item(ItemLocation::Inven, 0).unwrap(), owns_item.then_some(traded));
         }
         drain(&mut a); drain(&mut b);
-        assert!(trade_confirm_with_db(&ClientMap::new(sender as usize, &clients), &mut state, &db).await.is_err());
+        drop(state);
+        assert!(trade_confirm_with_db(&ClientMap::new(sender as usize, &clients), &shard, &db).await.is_err());
+    }
+    let mut exchange = {
+        let mut state = shard.lock().await;
+        let exchange = Exchange::new(&shard, &[state.get_player(1).unwrap()]);
+        state.get_player_mut(1).unwrap().set_taros(999);
+        exchange
+    };
+    exchange.after[0].set_taros(777);
+    assert!(exchange.commit(&db).await.is_err());
+    assert_eq!(shard.lock().await.get_player(1).unwrap().get_taros(), 999);
+    assert_eq!(db.load_player(accounts[0], 1).await.unwrap().unwrap().get_taros(), 1000);
+
+    drop(db);
+    // The SQLite worker closes the last file handle asynchronously on Windows.
+    for attempt in 0..50 {
+        match std::fs::remove_file(&path) {
+            Ok(()) => break,
+            Err(e) if attempt < 49 && e.raw_os_error() == Some(32) => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("Failed to remove {path}: {e}"),
+        }
     }
 }

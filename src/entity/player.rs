@@ -650,6 +650,18 @@ impl Player {
         }
     }
 
+    pub(crate) fn matches_exchange(&self, before: &Player) -> bool {
+        self.uid == before.uid && self.id == before.id && self.trade_id == before.trade_id
+            && self.taros == before.taros && self.inventory.main == before.inventory.main
+            && self.flags.payzone_flag == before.flags.payzone_flag
+    }
+
+    pub(crate) fn apply_exchange(&mut self, after: &Player) {
+        self.inventory.main = after.inventory.main;
+        self.taros = after.taros;
+        self.trade_id = after.trade_id;
+    }
+
     pub fn get_uid(&self) -> i64 {
         self.uid
     }
@@ -1457,6 +1469,12 @@ impl Player {
     }
 
     pub fn set_tutorial_done(&mut self) {
+        if self.flags.tutorial_flag {
+            return;
+        }
+        // Tutorial combat has local HP. The shared shard can have a completely
+        // different health value when the character transfers to Sector V.
+        self.hp = self.get_max_hp();
         self.flags.tutorial_flag = true;
         self.restore_tutorial_missions();
         // unlock buttercup

@@ -48,10 +48,11 @@ fn weapon_rules(player: &crate::entity::Player) -> FFResult<(Option<WeaponTarget
     } else { Ok((Some(WeaponTargetMode::Hand), 200, 1, Duration::from_millis(1000))) }
 }
 
-fn weapon_available(player: &crate::entity::Player, delay: Duration, now: SystemTime) -> FFResult<()> {
+// Use the server timestamp taken before waiting for the shard lock for both shots.
+fn weapon_available(player: &crate::entity::Player, delay: Duration, received_at: SystemTime) -> FFResult<()> {
     if player.is_dead() || player.vehicle_speed.is_some() || player.skyway_ride.is_some()
         || [BuffID::Stun, BuffID::Sleep, BuffID::KnockDown].iter().any(|id| player.has_buff(*id, None))
-        || player.last_weapon_attack.is_some_and(|at| now.duration_since(at).unwrap_or_default() < delay) {
+        || player.last_weapon_attack.is_some_and(|at| received_at.duration_since(at).unwrap_or_default() < delay) {
         return Err(invalid_weapon("Weapon is not available"));
     }
     Ok(())
@@ -87,7 +88,12 @@ fn validate_weapon_targets(pc_id: i32, targets: &[EntityID], range: u32, count: 
     Ok(cost)
 }
 
-pub fn pc_attack_npcs(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) -> FFResult<()> {
+pub fn pc_attack_npcs(
+    pkt: Packet,
+    clients: &ClientMap,
+    state: &mut ShardServerState,
+    received_at: SystemTime,
+) -> FFResult<()> {
     let pc_id = clients.get_sender().get_player_id()?;
     let request = *pkt.get::<sP_CL2FE_REQ_PC_ATTACK_NPCs>()?;
     let count = request.iNPCCnt as usize;
@@ -97,10 +103,15 @@ pub fn pc_attack_npcs(pkt: Packet, clients: &ClientMap, state: &mut ShardServerS
     let mut reader = PacketReader::new(&pkt); reader.get_struct::<sP_CL2FE_REQ_PC_ATTACK_NPCs>()?;
     let mut targets = Vec::with_capacity(count);
     for _ in 0..count { targets.push(EntityID::NPC(reader.get_struct::<sTargetNpcId>()?.iNPC_ID)); }
-    commit_weapon_attack(pc_id, &targets, false, state)
+    commit_weapon_attack(pc_id, &targets, false, state, received_at)
 }
 
-pub fn pc_attack_pcs(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) -> FFResult<()> {
+pub fn pc_attack_pcs(
+    pkt: Packet,
+    clients: &ClientMap,
+    state: &mut ShardServerState,
+    received_at: SystemTime,
+) -> FFResult<()> {
     let pc_id = clients.get_sender().get_player_id()?;
     // This native packet is the GM combat variant in local OpenFusion, not an
     // entitlement for ordinary accounts to damage other players.
@@ -116,7 +127,7 @@ pub fn pc_attack_pcs(pkt: Packet, clients: &ClientMap, state: &mut ShardServerSt
         let target = *reader.get_struct::<sCharacterTarget>()?;
         targets.push(match target.kind { 1 => EntityID::Player(target.id), 4 => EntityID::NPC(target.id), _ => return Err(invalid_weapon("Invalid character attack namespace")) });
     }
-    commit_weapon_attack(pc_id, &targets, true, state)
+    commit_weapon_attack(pc_id, &targets, true, state, received_at)
 }
 
 #[repr(C)]
@@ -124,14 +135,20 @@ pub fn pc_attack_pcs(pkt: Packet, clients: &ClientMap, state: &mut ShardServerSt
 struct sCharacterTarget { id: i32, kind: i32 }
 impl FFPacket for sCharacterTarget {}
 
-fn commit_weapon_attack(pc_id: i32, targets: &[EntityID], chars: bool, state: &mut ShardServerState) -> FFResult<()> {
+fn commit_weapon_attack(
+    pc_id: i32,
+    targets: &[EntityID],
+    chars: bool,
+    state: &mut ShardServerState,
+    received_at: SystemTime,
+) -> FFResult<()> {
     let player = state.get_player(pc_id)?;
     let (mode, range, count, delay) = weapon_rules(player)?;
     if matches!(mode, Some(WeaponTargetMode::Rocket | WeaponTargetMode::Grenade)) { return Err(invalid_weapon("Projectile weapon requires fire/hit transaction")); }
-    let now = SystemTime::now(); weapon_available(player, delay, now)?;
+    weapon_available(player, delay, received_at)?;
     let cost = validate_weapon_targets(pc_id, targets, range, count, state)?;
     let player = state.get_player_mut(pc_id)?;
-    let charged = player.consume_weapon_boosts(cost); player.last_weapon_attack = Some(now);
+    let charged = player.consume_weapon_boosts(cost); player.last_weapon_attack = Some(received_at);
     skills::do_basic_attack(EntityID::Player(pc_id), targets, charged, AttackContext { char_targets: chars, ..Default::default() }, state)
 }
 
@@ -524,6 +541,7 @@ pub fn pc_rocket_style_ready(
     pkt: Packet,
     clients: &ClientMap,
     state: &mut ShardServerState,
+    received_at: SystemTime,
 ) -> FFResult<()> {
     if pkt.read_bytes().len() != 4 + size_of::<sP_CL2FE_REQ_PC_ROCKET_STYLE_READY>() { return Err(invalid_weapon("Malformed rocket ready")); }
     let pkt: &sP_CL2FE_REQ_PC_ROCKET_STYLE_READY = pkt.get()?;
@@ -531,7 +549,7 @@ pub fn pc_rocket_style_ready(
     let player = state.get_player(pc_id)?;
     let (mode, _, _, delay) = weapon_rules(player)?;
     if mode != Some(WeaponTargetMode::Rocket) || pkt.iSkillID != 0 { return Err(invalid_weapon("Rocket ready does not match equipped weapon")); }
-    weapon_available(player, delay, SystemTime::now())?;
+    weapon_available(player, delay, received_at)?;
     let bcast = sP_FE2CL_PC_ROCKET_STYLE_READY {
         iPC_ID: pc_id,
         iSkillID: pkt.iSkillID,
@@ -548,6 +566,7 @@ pub fn pc_grenade_style_ready(
     pkt: Packet,
     clients: &ClientMap,
     state: &mut ShardServerState,
+    received_at: SystemTime,
 ) -> FFResult<()> {
     if pkt.read_bytes().len() != 4 + size_of::<sP_CL2FE_REQ_PC_GRENADE_STYLE_READY>() { return Err(invalid_weapon("Malformed grenade ready")); }
     let pkt: &sP_CL2FE_REQ_PC_GRENADE_STYLE_READY = pkt.get()?;
@@ -555,7 +574,7 @@ pub fn pc_grenade_style_ready(
     let player = state.get_player(pc_id)?;
     let (mode, _, _, delay) = weapon_rules(player)?;
     if mode != Some(WeaponTargetMode::Grenade) || pkt.iSkillID != 0 { return Err(invalid_weapon("Grenade ready does not match equipped weapon")); }
-    weapon_available(player, delay, SystemTime::now())?;
+    weapon_available(player, delay, received_at)?;
     let bcast = sP_FE2CL_PC_GRENADE_STYLE_READY {
         iPC_ID: pc_id,
         iSkillID: pkt.iSkillID,
@@ -572,25 +591,27 @@ pub fn pc_rocket_style_fire(
     pkt: Packet,
     clients: &ClientMap,
     state: &mut ShardServerState,
+    received_at: SystemTime,
 ) -> FFResult<()> {
     if pkt.read_bytes().len() != 4 + size_of::<sP_CL2FE_REQ_PC_ROCKET_STYLE_FIRE>() { return Err(invalid_weapon("Malformed rocket fire")); }
     let pkt: &sP_CL2FE_REQ_PC_ROCKET_STYLE_FIRE = pkt.get()?;
     if pkt.iSkillID != 0 { return Err(invalid_weapon("Unsupported rocket skill")); }
     let from = Position::new(pkt.iX, pkt.iY, pkt.iZ);
     let to = Position::new(pkt.iToX, pkt.iToY, pkt.iToZ);
-    fire_projectile(WeaponTargetMode::Rocket, Some(from), to, clients, state)
+    fire_projectile(WeaponTargetMode::Rocket, Some(from), to, clients, state, received_at)
 }
 
 pub fn pc_grenade_style_fire(
     pkt: Packet,
     clients: &ClientMap,
     state: &mut ShardServerState,
+    received_at: SystemTime,
 ) -> FFResult<()> {
     if pkt.read_bytes().len() != 4 + size_of::<sP_CL2FE_REQ_PC_GRENADE_STYLE_FIRE>() { return Err(invalid_weapon("Malformed grenade fire")); }
     let pkt: &sP_CL2FE_REQ_PC_GRENADE_STYLE_FIRE = pkt.get()?;
     if pkt.iSkillID != 0 { return Err(invalid_weapon("Unsupported grenade skill")); }
     let to = Position::new(pkt.iToX, pkt.iToY, pkt.iToZ);
-    fire_projectile(WeaponTargetMode::Grenade, None, to, clients, state)
+    fire_projectile(WeaponTargetMode::Grenade, None, to, clients, state, received_at)
 }
 
 fn fire_projectile(
@@ -599,6 +620,7 @@ fn fire_projectile(
     to: Position,
     clients: &ClientMap,
     state: &mut ShardServerState,
+    received_at: SystemTime,
 ) -> FFResult<()> {
     let client = clients.get_sender();
     let pc_id = client.get_player_id()?;
@@ -623,8 +645,9 @@ fn fire_projectile(
 
     let flight_time = weapon_stats.projectile_time.unwrap_or(Duration::ZERO);
     let weapon_boosts_needed = BATTERY_BASE_COST + weapon_stats.required_level.max(0) as u32;
+    // Projectile lifetime starts at launch, even when the request waited for the lock.
     let now = SystemTime::now();
-    weapon_available(player, weapon_stats.attack_delay, now)?;
+    weapon_available(player, weapon_stats.attack_delay, received_at)?;
     let start_pos = from.unwrap_or_else(|| player.get_position());
     if distance(start_pos, player.get_position()) > 250.0 || distance(player.get_position(), to) > f64::from(weapon_stats.attack_range) + 200.0 {
         return Err(invalid_weapon("Projectile launch or destination is out of weapon range"));
@@ -662,7 +685,7 @@ fn fire_projectile(
             format!("Player {} has too many projectiles in flight", pc_id),
         )
     })?;
-    player.last_weapon_attack = Some(now);
+    player.last_weapon_attack = Some(received_at);
     let bullet: sPCBullet = projectile.into();
     let weapon_boosts = player.get_weapon_boosts() as i32;
 

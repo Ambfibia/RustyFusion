@@ -1,7 +1,7 @@
 use uuid::Uuid;
 
 use crate::{
-    database::db_get,
+    database::{db_get, Database, DbImpl, Exchange},
     defines::*,
     entity::{Entity, EntityID},
     enums::*,
@@ -480,13 +480,14 @@ pub fn trade_confirm_cancel(
     Ok(())
 }
 
-pub async fn trade_confirm(clients: &ClientMap<'_>, state: &mut ShardServerState) -> FFResult<()> {
+pub async fn trade_confirm(clients: &ClientMap<'_>, state: &std::sync::Arc<tokio::sync::Mutex<ShardServerState>>) -> FFResult<()> {
     trade_confirm_with_db(clients, state, db_get()).await
 }
 
-async fn trade_confirm_with_db(
-    clients: &ClientMap<'_>, state: &mut ShardServerState, db: &impl crate::database::DbImpl,
+async fn trade_confirm_with_db<D: DbImpl>(
+    clients: &ClientMap<'_>, shard: &std::sync::Arc<tokio::sync::Mutex<ShardServerState>>, db: &Database<D>,
 ) -> FFResult<()> {
+    let mut state = shard.lock().await;
     let client = clients.get_sender();
     let pc_id = client.get_player_id()?;
     let player = state.get_player(pc_id)?;
@@ -519,15 +520,12 @@ async fn trade_confirm_with_db(
         return Ok(());
     }
 
-    // carry out trade
-
-    let player = state.get_player_mut(pc_id)?;
+    // Retain the trade IDs on the live players until commit. Removing the
+    // context consumes both confirmations, so a replay cannot start a second save.
+    let mut exchange = Exchange::new(shard, &[state.get_player(pc_id)?, state.get_player(pc_id_other)?]);
+    let [player, player_other] = exchange.after.as_mut_slice() else { unreachable!() };
     player.trade_id = None;
-    let mut player = player.clone();
-
-    let player_other = state.get_player_mut(pc_id_other)?;
     player_other.trade_id = None;
-    let mut player_other = player_other.clone();
 
     let trade = state
         .ongoing_trades
@@ -535,23 +533,15 @@ async fn trade_confirm_with_db(
         .ok_or_else(|| FFError::build(Severity::Warning, "Trade expired".to_owned()))?;
     let id_from = trade.get_id_from();
     let id_to = trade.get_id_to();
-    if let Ok((items, items_other)) = trade.resolve((&mut player, &mut player_other)) {
-        let player_taros = player.get_taros();
-        let player_other_taros = player_other.get_taros();
-
-        if let Err(error) = db.save_players(&[&player, &player_other]).await {
-            let abort = sP_FE2CL_REP_PC_TRADE_CONFIRM_ABORT {
-                iID_Request: pc_id,
-                iID_From: id_from,
-                iID_To: id_to,
-            };
-            client.send_packet(P_FE2CL_REP_PC_TRADE_CONFIRM_ABORT, &abort);
-            client_other.send_packet(P_FE2CL_REP_PC_TRADE_CONFIRM_ABORT, &abort);
-            return Err(error);
-        }
-        *state.get_player_mut(pc_id)? = player.clone();
-        *state.get_player_mut(pc_id_other)? = player_other.clone();
-
+    drop(state);
+    let result = trade.resolve((player, player_other));
+    let player_taros = player.get_taros();
+    let player_other_taros = player_other.get_taros();
+    let saved = match result {
+        Ok(items) => exchange.commit(db).await.map(|()| items),
+        Err(error) => Err(error),
+    };
+    if let Ok((items, items_other)) = saved {
         let resp = sP_FE2CL_REP_PC_TRADE_CONFIRM_SUCC {
             iID_Request: pc_id,
             iID_From: id_from,
@@ -573,6 +563,12 @@ async fn trade_confirm_with_db(
         client.send_packet(P_FE2CL_REP_PC_TRADE_CONFIRM_SUCC, &resp);
         Ok(())
     } else {
+        let mut state = shard.lock().await;
+        for id in [pc_id, pc_id_other] {
+            if let Ok(p) = state.get_player_mut(id) {
+                if p.trade_id == Some(trade_id) { p.trade_id = None; }
+            }
+        }
         let resp = sP_FE2CL_REP_PC_TRADE_CONFIRM_ABORT {
             iID_Request: resp.iID_Request,
             iID_From: resp.iID_From,
@@ -581,7 +577,7 @@ async fn trade_confirm_with_db(
 
         client_other.send_packet(P_FE2CL_REP_PC_TRADE_CONFIRM_ABORT, &resp);
         client.send_packet(P_FE2CL_REP_PC_TRADE_CONFIRM_ABORT, &resp);
-        Ok(())
+        saved.map(|_| ())
     }
 }
 

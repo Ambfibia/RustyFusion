@@ -876,3 +876,43 @@ fn pack_followers_resync_hp_when_the_leader_gets_home() {
     );
     assert_eq!({ heals[0].1.iHP }, max_hp);
 }
+
+#[test]
+fn each_active_mob_skill_sends_one_result_with_the_expected_wire_size() {
+    // One published NPC per distinct ActiveSkill1. Sizes exclude the packet ID and header.
+    for (npc_type, skill_id, trailer) in [
+        (2470, 110, 16),
+        (2468, 111, 20),
+        (3377, 112, 32),
+        (3415, 114, 32),
+        (3176, 116, 32),
+        (3373, 117, 40),
+        (3390, 140, 36),
+        (3376, 170, 16),
+    ] {
+        let id = 83_000 + npc_type;
+        let (mut state, mut rx) = fixture(id, npc_type, 100);
+        state.get_npc_mut(id).unwrap().target_id = Some(EntityID::Player(PC_ID));
+        drain(&mut rx);
+        crate::corruption::FORCED_ROLL.with(|r| r.set(Some(0)));
+        let cast = try_active_skill(id, &mut state);
+        crate::corruption::FORCED_ROLL.with(|r| r.set(None));
+        assert!(cast.unwrap(), "NPC {npc_type}, skill {skill_id}");
+        let packets = drain(&mut rx);
+        let hits = only(&packets, P_FE2CL_NPC_SKILL_HIT);
+        assert_eq!(hits.len(), 1, "skill {skill_id}");
+        let head = *hits[0].get::<sP_FE2CL_NPC_SKILL_HIT>().unwrap();
+        assert_eq!({ head.iNPC_ID }, id);
+        assert_eq!({ head.iSkillID }, skill_id);
+        assert_eq!(
+            { head.eST },
+            tdata_get().get_skill(skill_id).unwrap().skill_type as i32
+        );
+        assert_eq!({ head.iTargetCnt }, 1, "skill {skill_id}");
+        assert_eq!(
+            hits[0].read_bytes().len(),
+            4 + 28 + trailer,
+            "skill {skill_id}"
+        );
+    }
+}

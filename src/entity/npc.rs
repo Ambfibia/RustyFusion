@@ -302,11 +302,13 @@ impl NPC {
         state.get_npc_mut(npc_id).unwrap().interacting_pcs = interacting_pc_ids;
 
         // tick buffs
-        let mut buff_effects = Vec::new();
+        let mut pending_buff_effects = std::mem::take(&mut state.pending_buff_effects);
         let npc = state.get_npc_mut(npc_id).unwrap();
-        let buffs_updated = !npc.buffs.tick(npc_eid, &mut buff_effects).is_empty();
+        let buffs_updated = !npc.buffs.tick(npc_eid, &mut pending_buff_effects).is_empty();
+        state.pending_buff_effects = pending_buff_effects;
 
         if buffs_updated {
+            let npc = state.get_npc(npc_id).unwrap();
             let bcast = sP_FE2CL_CHAR_TIME_BUFF_TIME_OUT {
                 eCT: CharType::NPC as i32,
                 iID: npc_id,

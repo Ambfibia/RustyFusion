@@ -2,6 +2,20 @@ use super::*;
 use crate::{chunk::TickMode, net::{ClientMessage, ClientMetadata, ClientType}, tabledata::tdata_init};
 
 #[test]
+fn tutorial_handoff_restores_health_once_before_sector_v() {
+    tdata_init().unwrap();
+    let mut player = Player::new(1, 0);
+    player.set_hp(0);
+    player.set_tutorial_done();
+    assert!(player.flags.tutorial_flag);
+    assert_eq!(player.get_hp(), player.get_max_hp());
+
+    player.set_hp(1);
+    player.set_tutorial_done();
+    assert_eq!(player.get_hp(), 1);
+}
+
+#[test]
 fn quest_stack_update_and_consumption_reuse_existing_stack_after_an_earlier_hole() {
     tdata_init().unwrap();
     let mut player = Player::new(1, 0);

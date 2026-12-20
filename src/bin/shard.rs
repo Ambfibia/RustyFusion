@@ -172,7 +172,7 @@ async fn main() -> FFResult<()> {
                     .check_for_expired_vehicles(SystemTime::now());
             }
             _ = login_conn_timer.tick() => {
-                log_if_failed(shard::connect_to_login_server(&mut server, &mut *state.lock().await).await);
+                log_if_failed(shard::connect_to_login_server(&mut server, &state).await);
             }
             _ = db_conn_timer.tick() => {
                 log_if_failed(db_init(Severity::Fatal).await);
@@ -184,8 +184,7 @@ async fn main() -> FFResult<()> {
             }
             _ = save_timer.tick() => {
                 if save_handle.is_none() {
-                    let state = state.lock().await;
-                    save_handle = shard::do_save(&state);
+                    save_handle = Some(shard::do_save(state.clone()));
                 }
             }
             res = async { save_handle.as_mut().unwrap().await }, if save_handle.is_some() => {
@@ -209,6 +208,10 @@ async fn main() -> FFResult<()> {
         }
     }
 
+    if let Some(handle) = save_handle {
+        log_if_failed(handle.await.unwrap());
+    }
+    log_if_failed(shard::do_save(state.clone()).await.unwrap());
     // final TUI render before cleanup
     log(Severity::Info, "Shard server shutting down...");
     logger.drain();
@@ -219,11 +222,6 @@ async fn main() -> FFResult<()> {
     if let Some((terminal, tui, _)) = &mut tui {
         let _ =
             terminal.draw(|frame| tui.render(frame, &state, &clients, logger.buffer().unwrap()));
-    }
-
-    // save players
-    if let Some(handle) = shard::do_save(&state) {
-        let _ = handle.await;
     }
 
     let client_map = ClientMap::new(0, &clients);

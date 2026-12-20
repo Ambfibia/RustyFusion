@@ -264,6 +264,8 @@ pub async fn pc_exit(clients: &ClientMap<'_>, state: Arc<Mutex<ShardServerState>
 
     // save to db
     let db = db_get();
+    // A snapshot taken before removal must finish before the final save.
+    let _snapshot = db.snapshots.read().await;
     if let Err(error) = db.save_player(&player).await {
         // Never confirm exit when the authoritative player snapshot was not
         // persisted. The client treats EOF without an ack as a failed exit.

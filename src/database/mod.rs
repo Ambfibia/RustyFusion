@@ -125,12 +125,14 @@ pub fn db_error_severity() -> Severity {
 pub struct Database<D> {
     inner: D,
     disconnected: AtomicBool,
+    pub(crate) snapshots: tokio::sync::RwLock<()>,
 }
 impl<D> Database<D> {
     fn new(inner: D) -> Self {
         Self {
             inner,
             disconnected: AtomicBool::new(false),
+            snapshots: tokio::sync::RwLock::new(()),
         }
     }
 }
@@ -143,6 +145,63 @@ pub(crate) async fn open_test_sqlite(db_path: &str) -> Database<sqlite::SqliteDa
     let _ = DB_ERROR_SEVERITY.set(Severity::Warning);
     let cfg = test_suite::build_config(db_path);
     Database::new(sqlite::SqliteDatabase::connect(&cfg.general).await.unwrap())
+}
+
+// A trade or mail transfer writes the participating players and optional mail
+// in one transaction. Revalidate under the shard lock immediately before COMMIT.
+// Never wait for the shard while holding a DB transaction (other handlers may
+// still use the opposite lock order). A stale snapshot is not a DB failure.
+#[derive(Clone)]
+pub struct Exchange {
+    shard: std::sync::Arc<tokio::sync::Mutex<crate::state::ShardServerState>>,
+    before: Vec<Player>,
+    pub(crate) after: Vec<Player>,
+    pub(crate) mail: Option<Email>,
+}
+
+pub enum ExchangeResult {
+    Busy,
+    Changed,
+    Committed(tokio::sync::OwnedMutexGuard<crate::state::ShardServerState>),
+}
+
+impl Exchange {
+    pub(crate) fn new(
+        shard: &std::sync::Arc<tokio::sync::Mutex<crate::state::ShardServerState>>,
+        players: &[&Player],
+    ) -> Self {
+        let before: Vec<_> = players.iter().map(|p| (*p).clone()).collect();
+        Self { shard: shard.clone(), after: before.clone(), before, mail: None }
+    }
+
+    fn validate(&self) -> Result<tokio::sync::OwnedMutexGuard<crate::state::ShardServerState>, ExchangeResult> {
+        let state = self.shard.clone().try_lock_owned().map_err(|_| ExchangeResult::Busy)?;
+        for player in &self.before {
+            if !state.get_player(player.get_player_id()).is_ok_and(|p| p.matches_exchange(player)) {
+                return Err(ExchangeResult::Changed);
+            }
+        }
+        Ok(state)
+    }
+
+    pub(crate) async fn commit<D: DbImpl>(&self, db: &Database<D>) -> FFResult<()> {
+        let _snapshot = db.snapshots.read().await;
+        for _ in 0..3 {
+            match db.save_exchange(self).await? {
+                ExchangeResult::Committed(mut state) => {
+                    // Only replace the wallet and main bag. Movement, timers and HP
+                    // may have advanced while the database was writing.
+                    for player in &self.after {
+                        state.get_player_mut(player.get_player_id())?.apply_exchange(player);
+                    }
+                    return Ok(());
+                }
+                ExchangeResult::Changed => break,
+                ExchangeResult::Busy => drop(self.shard.lock().await),
+            }
+        }
+        Err(FFError::build(Severity::Warning, "Exchange interrupted by a state change".into()))
+    }
 }
 
 /// Defines the `DbImpl` trait and generates a delegating implementation for `Database<D>`.
@@ -220,6 +279,7 @@ define_db_api! {
     redeem_code(&self, player: &Player, code: &str) -> bool;
     is_code_redeemed(&self, pc_uid: BigInt, code: &str) -> bool;
     save_players(&self, players: &[&Player]) -> ();
+    save_exchange(&self, exchange: &Exchange) -> ExchangeResult;
     load_player(&self, acc_id: BigInt, pc_uid: BigInt) -> Option<Player>;
     load_players(&self, acc_id: BigInt) -> Vec<Player>;
     delete_player(&self, pc_uid: BigInt) -> ();

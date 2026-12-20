@@ -81,6 +81,22 @@ pub fn handle_packet<'a>(
             return pc::pc_exit(&clients, state).await;
         }
 
+        match pkt_id {
+            P_LS2FE_REP_BUDDY_WARP_SUCC => return login::login_buddy_warp_succ(pkt, &state).await,
+            P_CL2FE_REQ_SET_PC_BLOCK => return buddy::set_pc_block(pkt, &clients, &state).await,
+            P_CL2FE_REQ_PC_EMAIL_UPDATE_CHECK => return email::email_update_check(&clients, &state).await,
+            P_CL2FE_REQ_PC_RECV_EMAIL_PAGE_LIST => return email::email_receive_page_list(pkt, &clients, &state).await,
+            P_CL2FE_REQ_PC_READ_EMAIL => return email::email_read(pkt, &clients, &state).await,
+            P_CL2FE_REQ_PC_RECV_EMAIL_CANDY => return email::email_receive_taros(pkt, &clients, &state).await,
+            P_CL2FE_REQ_PC_RECV_EMAIL_ITEM => return email::email_receive_item(pkt, &clients, &state).await,
+            P_CL2FE_REQ_PC_RECV_EMAIL_ITEM_ALL => return email::email_receive_item_all(pkt, &clients, &state).await,
+            P_CL2FE_REQ_PC_DELETE_EMAIL => return email::email_delete(pkt, &clients, &state).await,
+            P_CL2FE_REQ_PC_SEND_EMAIL => return email::email_send(pkt, &clients, &state).await,
+            P_CL2FE_REQ_PC_TRADE_CONFIRM => return trade::trade_confirm(&clients, &state).await,
+            P_CL2FE_REQ_EP_RACE_END => return racing::race_end(pkt, &clients, &state).await,
+            _ => {}
+        }
+
         let mut state = state.lock().await;
         let state = &mut *state;
         match pkt_id {
@@ -103,7 +119,6 @@ pub fn handle_packet<'a>(
             P_LS2FE_REQ_SEND_BUDDY_MENUCHAT => login::login_buddy_menuchat(pkt, &clients, state),
             P_LS2FE_REP_SEND_BUDDY_MENUCHAT_SUCC => login::buddy_menuchat_succ(pkt, state),
             P_LS2FE_REQ_BUDDY_WARP => login::login_buddy_warp(pkt, &clients, state),
-            P_LS2FE_REP_BUDDY_WARP_SUCC => login::login_buddy_warp_succ(pkt, state).await,
             P_LS2FE_REP_BUDDY_WARP_FAIL => login::login_buddy_warp_fail(pkt, state),
             P_LS2FE_REP_LIVE_CHECK => {
                 clients.get_sender().clear_live_check();
@@ -135,7 +150,6 @@ pub fn handle_packet<'a>(
             P_CL2FE_REQ_EP_RACE_START => racing::race_start(pkt, &clients, state),
             P_CL2FE_REQ_EP_GET_RING => racing::race_get_ring(pkt, &clients, state),
             P_CL2FE_REQ_EP_RACE_CANCEL => racing::race_cancel(pkt, &clients, state),
-            P_CL2FE_REQ_EP_RACE_END => racing::race_end(pkt, &clients, state).await,
             P_CL2FE_REQ_PC_TRANSPORT_WARP => {
                 pc::pc_transport_warp(pkt, clients.get_sender(), state)
             }
@@ -207,21 +221,21 @@ pub fn handle_packet<'a>(
                 chat::send_buddy_menuchat_message(pkt, &clients, state)
             }
             //
-            P_CL2FE_REQ_PC_ATTACK_NPCs => combat::pc_attack_npcs(pkt, &clients, state),
+            P_CL2FE_REQ_PC_ATTACK_NPCs => combat::pc_attack_npcs(pkt, &clients, state, time),
             P_CL2FE_DOT_DAMAGE_ONOFF => crate::infection::on_off(pkt, &clients, state),
-            P_CL2FE_REQ_PC_ATTACK_CHARs => combat::pc_attack_pcs(pkt, &clients, state),
+            P_CL2FE_REQ_PC_ATTACK_CHARs => combat::pc_attack_pcs(pkt, &clients, state, time),
             P_CL2FE_REQ_NANO_SKILL_USE => combat::nano_skill_use(pkt, &clients, state),
             P_CL2FE_REQ_REGIST_RXCOM => nano::recall_register(pkt, clients.get_sender(), state),
             P_CL2FE_REQ_PC_ROCKET_STYLE_READY => {
-                combat::pc_rocket_style_ready(pkt, &clients, state)
+                combat::pc_rocket_style_ready(pkt, &clients, state, time)
             }
-            P_CL2FE_REQ_PC_ROCKET_STYLE_FIRE => combat::pc_rocket_style_fire(pkt, &clients, state),
+            P_CL2FE_REQ_PC_ROCKET_STYLE_FIRE => combat::pc_rocket_style_fire(pkt, &clients, state, time),
             P_CL2FE_REQ_PC_ROCKET_STYLE_HIT => combat::pc_projectile_hit(pkt, &clients, state),
             P_CL2FE_REQ_PC_GRENADE_STYLE_READY => {
-                combat::pc_grenade_style_ready(pkt, &clients, state)
+                combat::pc_grenade_style_ready(pkt, &clients, state, time)
             }
             P_CL2FE_REQ_PC_GRENADE_STYLE_FIRE => {
-                combat::pc_grenade_style_fire(pkt, &clients, state)
+                combat::pc_grenade_style_fire(pkt, &clients, state, time)
             }
             P_CL2FE_REQ_PC_GRENADE_STYLE_HIT => combat::pc_projectile_hit(pkt, &clients, state),
             //
@@ -271,25 +285,8 @@ pub fn handle_packet<'a>(
             P_CL2FE_REQ_GET_BUDDY_STATE => buddy::get_buddy_state(&clients, state),
             P_CL2FE_REQ_PC_BUDDY_WARP => buddy::pc_buddy_warp(pkt, &clients, state),
             P_CL2FE_REQ_GET_BUDDY_STYLE => buddy::get_buddy_style(pkt, &clients, state),
-            P_CL2FE_REQ_SET_BUDDY_BLOCK => buddy::set_buddy_block(pkt, &clients, state).await,
-            P_CL2FE_REQ_REMOVE_BUDDY => buddy::remove_buddy(pkt, &clients, state).await,
-            P_CL2FE_REQ_SET_PC_BLOCK => buddy::set_pc_block(pkt, &clients, state).await,
-            //
-            P_CL2FE_REQ_PC_EMAIL_UPDATE_CHECK => email::email_update_check(&clients, state).await,
-            P_CL2FE_REQ_PC_RECV_EMAIL_PAGE_LIST => {
-                email::email_receive_page_list(pkt, &clients, state).await
-            }
-            P_CL2FE_REQ_PC_READ_EMAIL => email::email_read(pkt, &clients, state).await,
-            P_CL2FE_REQ_PC_RECV_EMAIL_CANDY => {
-                email::email_receive_taros(pkt, &clients, state).await
-            }
-            P_CL2FE_REQ_PC_RECV_EMAIL_ITEM => email::email_receive_item(pkt, &clients, state).await,
-            P_CL2FE_REQ_PC_RECV_EMAIL_ITEM_ALL => {
-                email::email_receive_item_all(pkt, &clients, state).await
-            }
-            P_CL2FE_REQ_PC_DELETE_EMAIL => email::email_delete(pkt, &clients, state).await,
-            P_CL2FE_REQ_PC_SEND_EMAIL => email::email_send(pkt, &clients, state).await,
-            //
+            P_CL2FE_REQ_SET_BUDDY_BLOCK => buddy::set_buddy_block(pkt, &clients, state),
+            P_CL2FE_REQ_REMOVE_BUDDY => buddy::remove_buddy(pkt, &clients, state),
             P_CL2FE_REQ_PC_TRADE_OFFER => trade::trade_offer(pkt, &clients, state),
             P_CL2FE_REQ_PC_TRADE_OFFER_REFUSAL => trade::trade_offer_refusal(pkt, &clients, state),
             P_CL2FE_REQ_PC_TRADE_OFFER_ACCEPT => trade::trade_offer_accept(pkt, &clients, state),
@@ -302,7 +299,6 @@ pub fn handle_packet<'a>(
             P_CL2FE_REQ_PC_TRADE_CONFIRM_CANCEL => {
                 trade::trade_confirm_cancel(pkt, &clients, state)
             }
-            P_CL2FE_REQ_PC_TRADE_CONFIRM => trade::trade_confirm(&clients, state).await,
             P_CL2FE_REQ_PC_TRADE_EMOTES_CHAT => trade::trade_emotes_chat(pkt, &clients, state),
             //
             P_CL2FE_REQ_REGIST_TRANSPORTATION_LOCATION => {
@@ -365,6 +361,7 @@ pub fn handle_disconnect(
             let player = Player::remove_from_state(pc_id, state);
             tokio::spawn(async move {
                 let db = db_get();
+                let _snapshot = db.snapshots.read().await;
                 log_if_failed(db.save_player(&player).await);
             });
         }
@@ -405,36 +402,31 @@ pub fn send_live_check(client: &FFClient) {
     }
 }
 
-pub fn do_save(state: &ShardServerState) -> Option<JoinHandle<FFResult<(usize, Duration)>>> {
-    let pc_ids: Vec<i32> = state.entity_map.get_player_ids().collect();
-    if pc_ids.is_empty() {
-        return None;
-    }
-
-    let time_start = Instant::now();
-    log(
-        Severity::Info,
-        &format!("Saving {} player(s)...", pc_ids.len()),
-    );
-
-    let players: Vec<Player> = pc_ids
-        .iter()
-        .map(|pc_id| state.get_player(*pc_id).unwrap().clone())
-        .collect();
-
-    let handle = tokio::spawn(async move {
+pub fn do_save(shard: Arc<Mutex<ShardServerState>>) -> JoinHandle<FFResult<(usize, Duration)>> {
+    tokio::spawn(async move {
+        let start = Instant::now();
+        if shard.lock().await.entity_map.get_player_ids().next().is_none() {
+            return Ok((0, start.elapsed()));
+        }
         let db = db_get();
-        let player_refs: Vec<&Player> = players.iter().collect();
-        db.save_players(&player_refs).await.map_err(|e| {
-            FFError::build(Severity::Warning, "Failed to autosave players".to_string())
-                .with_parent(e)
-        })?;
-
-        let duration = time_start.elapsed();
-        Ok((players.len(), duration))
-    });
-
-    Some(handle)
+        // Take the snapshot after earlier exchanges and finish saving it before
+        // later exchanges. Neither step waits for the database under the shard lock.
+        let _snapshot = db.snapshots.write().await;
+        let players: Vec<_> = {
+            let state = shard.lock().await;
+            state.entity_map.get_player_ids()
+                .map(|id| state.get_player(id).unwrap().clone())
+                .collect()
+        };
+        if !players.is_empty() {
+            let refs: Vec<_> = players.iter().collect();
+            db.save_players(&refs).await.map_err(|e| {
+                FFError::build(Severity::Warning, "Failed to autosave players".to_string())
+                    .with_parent(e)
+            })?;
+        }
+        Ok((players.len(), start.elapsed()))
+    })
 }
 
 pub fn shutdown_notify_clients(clients: &ClientMap, state: &ShardServerState) {
@@ -534,9 +526,9 @@ pub fn send_status_to_login_server(clients: &ClientMap, state: &ShardServerState
 
 pub async fn connect_to_login_server(
     shard_server: &mut FFServer<ShardServerState>,
-    state: &mut ShardServerState,
+    state: &Mutex<ShardServerState>,
 ) -> FFResult<()> {
-    if is_login_server_connected(state) {
+    if is_login_server_connected(&*state.lock().await) {
         return Ok(());
     }
 

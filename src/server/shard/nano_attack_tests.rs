@@ -306,3 +306,99 @@ fn target_body_extent_and_area_boundary_match_native_selection() {
         (111, 220, 220)
     );
 }
+
+#[test]
+fn every_published_nano_tune_activates_or_casts_with_its_own_skill() {
+    use crate::{
+        entity::Group,
+        enums::{BuffID, BuffType, SkillType, TargetType},
+        tabledata::tdata_get,
+    };
+    tdata_init().unwrap();
+    let data = tdata_get();
+    let mut checked = 0;
+    for id in 1..data.get_nano_book_size() as i16 {
+        let Ok(stats) = data.get_nano_stats(id) else {
+            continue;
+        };
+        for (tune, skill_id) in stats.tunes.into_iter().zip(stats.skills) {
+            let case = format!("Nano {id}, tune {tune}, skill {skill_id}");
+            let skill = data.get_skill(skill_id).unwrap();
+            assert_eq!(
+                data.get_nano_tuning(tune).unwrap().skill_id,
+                skill_id,
+                "{case}"
+            );
+            let (mut state, clients, mut rx) = fixture(id, skill_id);
+            let player = state.get_player_mut(1).unwrap();
+            assert_eq!(
+                player.get_active_nano().unwrap().selected_skill,
+                Some(skill_id),
+                "{case}"
+            );
+            checked += 1;
+            if skill.passive {
+                let buff = skill.get_buff_id().expect(&case);
+                assert!(player.has_buff(buff, Some(BuffType::Nano)), "{case}");
+                player.deactivate_nano();
+                assert!(!player.has_buff(buff, Some(BuffType::Nano)), "{case}");
+                continue;
+            }
+            let level = player.get_nano_skill_level();
+            let pos = player.get_position();
+            player.register_recall_point(1, pos);
+            player.set_hp(50);
+            if skill.skill_type == SkillType::PhoenixGroup {
+                let group_id = uuid::Uuid::new_v4();
+                let mut group = Group::new(EntityID::Player(1));
+                group.add_member(EntityID::Player(2)).unwrap();
+                player.group_id = Some(group_id);
+                let mut ally = Player::new(2, 0);
+                ally.set_player_id(2);
+                ally.group_id = Some(group_id);
+                ally.set_hp(0);
+                state.entity_map.track(Box::new(ally), TickMode::Always);
+                state.groups.insert(group_id, group);
+            }
+            let targets: &[i32] = match skill.target_type {
+                _ if matches!(skill.skill_type, SkillType::Recall | SkillType::RecallGroup) => &[],
+                TargetType::HostileNPCs => &[10],
+                TargetType::FriendlyPCs => &[1],
+                TargetType::CasterPC => &[],
+            };
+            nano_skill_use(request(targets), &ClientMap::new(1, &clients), &mut state)
+                .expect(&case);
+            assert_eq!(stamina(&state), 150 - skill.costs[level], "{case}");
+            if skill.skill_type == SkillType::PhoenixGroup {
+                assert!(
+                    state
+                        .get_player(2)
+                        .unwrap()
+                        .has_buff(BuffID::Phoenix, Some(BuffType::GroupNano)),
+                    "{case}"
+                );
+            }
+            if !matches!(
+                skill.skill_type,
+                SkillType::Recall
+                    | SkillType::RecallGroup
+                    | SkillType::RetroRocketSelf
+                    | SkillType::Dash
+            ) {
+                let reply = std::iter::from_fn(|| rx.try_recv().ok())
+                    .find_map(|message| match message {
+                        ClientMessage::SendPacket(p) if p.id() == P_FE2CL_NANO_SKILL_USE_SUCC => {
+                            Some(p)
+                        }
+                        _ => None,
+                    })
+                    .expect(&case);
+                let mut reader = PacketReader::new(&reply);
+                let result = *reader.get_struct::<sP_FE2CL_NANO_SKILL_USE_SUCC>().unwrap();
+                assert_eq!({ result.iSkillID }, skill_id, "{case}");
+                assert!(result.iTargetCnt > 0, "{case}");
+            }
+        }
+    }
+    assert_eq!(checked, 204);
+}

@@ -185,6 +185,97 @@ impl PostgresDatabase {
         Ok(num_updated)
     }
 
+    async fn update_email_in(tsct: &mut impl GenericClient, email: &Email) -> FFResult<()> {
+        Self::exec(
+            tsct,
+            "update_email",
+            &[
+                &email.pc_uid,
+                &email.msg_index,
+                &(email.read as Int),
+                &(email.has_attachments() as Int),
+                &(email.taros as Int),
+            ],
+        )
+        .await?;
+
+        // rewrite the attachment set so claimed items disappear
+        Self::exec(
+            tsct,
+            "clear_email_items",
+            &[&email.pc_uid, &email.msg_index],
+        )
+        .await?;
+        let save_email_item = Self::prep(&*tsct, "save_email_item").await?;
+        for (idx, item) in email.attachments.iter().enumerate() {
+            let Some(item) = item else {
+                continue;
+            };
+            let item_raw: sItemBase = Some(*item).into_proto();
+            tsct.execute(
+                &save_email_item,
+                &[
+                    &email.pc_uid,
+                    &email.msg_index,
+                    &(idx as Int + 1),
+                    &(item_raw.iID as Int),
+                    &(item_raw.iType as Int),
+                    &item_raw.iOpt,
+                    &item_raw.iTimeLimit,
+                ],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn send_email_in(tsct: &mut impl GenericClient, email: &Email) -> FFResult<Int> {
+        let rows = Self::query(&*tsct, "get_next_email_index", &[&email.pc_uid]).await?;
+        let msg_index: Int = rows.first().map_or(1, |row| row.get(0));
+
+        Self::exec(
+            tsct,
+            "save_email",
+            &[
+                &email.pc_uid,
+                &msg_index,
+                &(email.read as Int),
+                &(email.has_attachments() as Int),
+                &email.sender_uid,
+                &email.sender_first_name,
+                &email.sender_last_name,
+                &email.subject,
+                &email.body,
+                &(email.taros as Int),
+                &(util::get_timestamp_sec(email.send_time) as Int),
+                &(email.delete_time.map_or(0, util::get_timestamp_sec) as Int),
+            ],
+        )
+        .await?;
+
+        let save_email_item = Self::prep(&*tsct, "save_email_item").await?;
+        for (idx, item) in email.attachments.iter().enumerate() {
+            let Some(item) = item else {
+                continue;
+            };
+            let item_raw: sItemBase = Some(*item).into_proto();
+            tsct.execute(
+                &save_email_item,
+                &[
+                    &email.pc_uid,
+                    &msg_index,
+                    &(idx as Int + 1),
+                    &(item_raw.iID as Int),
+                    &(item_raw.iType as Int),
+                    &item_raw.iOpt,
+                    &item_raw.iTimeLimit,
+                ],
+            )
+            .await?;
+        }
+        Ok(msg_index)
+    }
+
     async fn save_player_internal(
         client: &mut impl GenericClient,
         player: &Player,
@@ -412,6 +503,7 @@ impl PostgresDatabase {
         let first_use_bytes: &[u8] = row.get("FirstUseFlag");
         player_flags.tip_flags = Bitfield::from_bytes(first_use_bytes, SIZEOF_TIP_FLAGS)?;
         player_flags.tutorial_flag = row.get::<_, Int>("TutorialFlag") != 0;
+        player_flags.payzone_flag = row.get::<_, Int>("PayZoneFlag") != 0;
         player_flags.name_check = (row.get::<_, Int>("NameCheck") as i8).try_into()?;
         player.flags = player_flags;
 
@@ -934,6 +1026,24 @@ impl DbImpl for PostgresDatabase {
         Ok(true)
     }
 
+    async fn save_exchange(&self, exchange: &Exchange) -> FFResult<ExchangeResult> {
+        let mut client = self.get_client().await?;
+        let mut tx = client.transaction().await?;
+        for player in &exchange.after {
+            Self::save_player_internal(&mut tx, player).await?;
+        }
+        if let Some(email) = &exchange.mail {
+            if email.msg_index == 0 { Self::send_email_in(&mut tx, email).await?; }
+            else { Self::update_email_in(&mut tx, email).await?; }
+        }
+        let state = match exchange.validate() {
+            Ok(guard) => guard,
+            Err(reason) => return Ok(reason),
+        };
+        tx.commit().await?;
+        Ok(ExchangeResult::Committed(state))
+    }
+
     async fn save_players(&self, players: &[&Player]) -> FFResult<()> {
         let mut client = self.get_client().await?;
         let mut tsct = client.transaction().await?;
@@ -988,48 +1098,7 @@ impl DbImpl for PostgresDatabase {
     async fn update_email(&self, email: &Email) -> FFResult<()> {
         let mut client = self.get_client().await?;
         let mut tsct = client.transaction().await?;
-
-        Self::exec(
-            &mut tsct,
-            "update_email",
-            &[
-                &email.pc_uid,
-                &email.msg_index,
-                &(email.read as Int),
-                &(email.has_attachments() as Int),
-                &(email.taros as Int),
-            ],
-        )
-        .await?;
-
-        // rewrite the attachment set so claimed items disappear
-        Self::exec(
-            &mut tsct,
-            "clear_email_items",
-            &[&email.pc_uid, &email.msg_index],
-        )
-        .await?;
-        let save_email_item = Self::prep(&tsct, "save_email_item").await?;
-        for (idx, item) in email.attachments.iter().enumerate() {
-            let Some(item) = item else {
-                continue;
-            };
-            let item_raw: sItemBase = Some(*item).into_proto();
-            tsct.execute(
-                &save_email_item,
-                &[
-                    &email.pc_uid,
-                    &email.msg_index,
-                    &(idx as Int + 1),
-                    &(item_raw.iID as Int),
-                    &(item_raw.iType as Int),
-                    &item_raw.iOpt,
-                    &item_raw.iTimeLimit,
-                ],
-            )
-            .await?;
-        }
-
+        Self::update_email_in(&mut tsct, email).await?;
         tsct.commit().await?;
         Ok(())
     }
@@ -1052,51 +1121,7 @@ impl DbImpl for PostgresDatabase {
     async fn send_email(&self, email: &Email) -> FFResult<Int> {
         let mut client = self.get_client().await?;
         let mut tsct = client.transaction().await?;
-
-        let rows = Self::query(&tsct, "get_next_email_index", &[&email.pc_uid]).await?;
-        let msg_index: Int = rows.first().map_or(1, |row| row.get(0));
-
-        Self::exec(
-            &mut tsct,
-            "save_email",
-            &[
-                &email.pc_uid,
-                &msg_index,
-                &(email.read as Int),
-                &(email.has_attachments() as Int),
-                &email.sender_uid,
-                &email.sender_first_name,
-                &email.sender_last_name,
-                &email.subject,
-                &email.body,
-                &(email.taros as Int),
-                &(util::get_timestamp_sec(email.send_time) as Int),
-                &(email.delete_time.map_or(0, util::get_timestamp_sec) as Int),
-            ],
-        )
-        .await?;
-
-        let save_email_item = Self::prep(&tsct, "save_email_item").await?;
-        for (idx, item) in email.attachments.iter().enumerate() {
-            let Some(item) = item else {
-                continue;
-            };
-            let item_raw: sItemBase = Some(*item).into_proto();
-            tsct.execute(
-                &save_email_item,
-                &[
-                    &email.pc_uid,
-                    &msg_index,
-                    &(idx as Int + 1),
-                    &(item_raw.iID as Int),
-                    &(item_raw.iType as Int),
-                    &item_raw.iOpt,
-                    &item_raw.iTimeLimit,
-                ],
-            )
-            .await?;
-        }
-
+        let msg_index = Self::send_email_in(&mut tsct, email).await?;
         tsct.commit().await?;
         Ok(msg_index)
     }

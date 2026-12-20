@@ -170,7 +170,7 @@ pub fn race_cancel(pkt: Packet, clients: &ClientMap, state: &mut ShardServerStat
 pub async fn race_end(
     pkt: Packet,
     clients: &ClientMap<'_>,
-    state: &mut ShardServerState,
+    shard: &tokio::sync::Mutex<ShardServerState>,
 ) -> FFResult<()> {
     let pkt: &sP_CL2FE_REQ_EP_RACE_END = pkt.get()?;
     let end_npc_id = pkt.iEndEcomID;
@@ -178,7 +178,8 @@ pub async fn race_end(
     let pc_id = client.get_player_id()?;
 
     let result = (async {
-        let (ep_id, _) = get_ep_for_npc(end_npc_id, state)?;
+        let mut state = shard.lock().await;
+        let (ep_id, _) = get_ep_for_npc(end_npc_id, &state)?;
         let race = state.ongoing_races.get(&pc_id).ok_or_else(|| {
             FFError::build(
                 Severity::Warning,
@@ -213,6 +214,9 @@ pub async fn race_end(
             timestamp: util::get_timestamp_sec(SystemTime::now()),
         };
 
+        state.ongoing_races.remove(&pc_id);
+        drop(state);
+
         // Practice runs don't go on the leaderboard, matching the client's
         // own labeling of the two modes.
         let db = db_get();
@@ -220,6 +224,7 @@ pub async fn race_end(
             db.save_race_result(&this_result).await?;
         }
 
+        let owner = this_result.pc_uid;
         let best = db
             .load_best_race_result(ep_id, this_result.pc_uid)
             .await?
@@ -227,7 +232,11 @@ pub async fn race_end(
         let best_rank = race_data.get_rank(best.score);
 
         // fusion matter reward, scaled by the racing reward rate
+        let mut state = shard.lock().await;
         let player = state.get_player_mut(pc_id)?;
+        if player.get_uid() != owner {
+            return Err(FFError::build(Severity::Warning, "Race participant changed".into()));
+        }
         let fm_rate = player
             .effective_reward_data()
             .get_reward_rate(RewardType::FusionMatter, RewardCategory::Racing as usize)
@@ -253,8 +262,6 @@ pub async fn race_end(
             }
         }
 
-        state.ongoing_races.remove(&pc_id);
-
         let resp = sP_FE2CL_REP_EP_RACE_END_SUCC {
             iEPRaceMode: mode as i32,
             iEPRaceTime: this_result.time_s,
@@ -276,8 +283,8 @@ pub async fn race_end(
     })
     .await;
 
+    if result.is_err() { shard.lock().await.ongoing_races.remove(&pc_id); }
     result.catch_fail(|| {
-        state.ongoing_races.remove(&pc_id);
         let resp = sP_FE2CL_REP_EP_RACE_END_FAIL {
             iErrorCode: ERROR_CODE_RACE_GENERIC,
         };

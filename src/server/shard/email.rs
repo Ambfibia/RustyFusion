@@ -1,7 +1,7 @@
 use std::time::SystemTime;
 
 use crate::{
-    database::{db_get, DbImpl as _},
+    database::{db_get, DbImpl as _, Exchange},
     defines::*,
     email::{get_email_cost, Email, EMAIL_ITEM_SLOTS},
     entity::Entity,
@@ -34,10 +34,10 @@ pub fn notify_new_email(client: &FFClient, num_unread: i32) {
 
 pub async fn email_update_check(
     clients: &ClientMap<'_>,
-    state: &mut ShardServerState,
+    shard: &std::sync::Arc<tokio::sync::Mutex<ShardServerState>>,
 ) -> FFResult<()> {
     let client = clients.get_sender();
-    let pc_uid = state.get_player(client.get_player_id()?)?.get_uid();
+    let pc_uid = shard.lock().await.get_player(client.get_player_id()?)?.get_uid();
     let num_unread = db_get().get_unread_email_count(pc_uid).await?;
     notify_new_email(client, num_unread);
     Ok(())
@@ -46,12 +46,12 @@ pub async fn email_update_check(
 pub async fn email_receive_page_list(
     pkt: Packet,
     clients: &ClientMap<'_>,
-    state: &mut ShardServerState,
+    shard: &std::sync::Arc<tokio::sync::Mutex<ShardServerState>>,
 ) -> FFResult<()> {
     let pkt: &sP_CL2FE_REQ_PC_RECV_EMAIL_PAGE_LIST = pkt.get()?;
     let page_num = pkt.iPageNum;
     let client = clients.get_sender();
-    let pc_uid = state.get_player(client.get_player_id()?)?.get_uid();
+    let pc_uid = shard.lock().await.get_player(client.get_player_id()?)?.get_uid();
 
     (async {
         let emails = db_get().load_emails(pc_uid, page_num as i32).await?;
@@ -78,12 +78,12 @@ pub async fn email_receive_page_list(
 pub async fn email_read(
     pkt: Packet,
     clients: &ClientMap<'_>,
-    state: &mut ShardServerState,
+    shard: &std::sync::Arc<tokio::sync::Mutex<ShardServerState>>,
 ) -> FFResult<()> {
     let pkt: &sP_CL2FE_REQ_PC_READ_EMAIL = pkt.get()?;
     let msg_index = pkt.iEmailIndex;
     let client = clients.get_sender();
-    let pc_uid = state.get_player(client.get_player_id()?)?.get_uid();
+    let pc_uid = shard.lock().await.get_player(client.get_player_id()?)?.get_uid();
 
     (async {
         let mut email = get_email(pc_uid, msg_index).await?;
@@ -117,16 +117,28 @@ pub async fn email_read(
     })
 }
 
+async fn prepare_claim(
+    shard: &std::sync::Arc<tokio::sync::Mutex<ShardServerState>>,
+    client: &FFClient, pc_id: i32, uid: i64,
+) -> FFResult<Exchange> {
+    let state = shard.lock().await;
+    let player = state.get_player(pc_id)?;
+    if client.get_player_id()? != pc_id || player.get_uid() != uid {
+        return Err(FFError::build(Severity::Warning, "Stale mail request".into()));
+    }
+    Ok(Exchange::new(shard, &[player]))
+}
+
 pub async fn email_receive_taros(
     pkt: Packet,
     clients: &ClientMap<'_>,
-    state: &mut ShardServerState,
+    shard: &std::sync::Arc<tokio::sync::Mutex<ShardServerState>>,
 ) -> FFResult<()> {
     let pkt: &sP_CL2FE_REQ_PC_RECV_EMAIL_CANDY = pkt.get()?;
     let msg_index = pkt.iEmailIndex;
     let client = clients.get_sender();
     let pc_id = client.get_player_id()?;
-    let pc_uid = state.get_player(pc_id)?.get_uid();
+    let pc_uid = shard.lock().await.get_player(pc_id)?.get_uid();
 
     (async {
         let mut email = get_email(pc_uid, msg_index).await?;
@@ -137,7 +149,8 @@ pub async fn email_receive_taros(
             ));
         }
 
-        let player = state.get_player_mut(pc_id)?;
+        let mut exchange = prepare_claim(shard, client, pc_id, pc_uid).await?;
+        let player = &mut exchange.after[0];
         let new_taros = (player.get_taros() as u64 + email.taros as u64).min(PC_CANDY_MAX as u64);
         let taros_taken = new_taros - player.get_taros() as u64;
         if taros_taken == 0 {
@@ -150,7 +163,8 @@ pub async fn email_receive_taros(
 
         // only clear what actually fit; the rest stays in the mailbox
         email.taros -= taros_taken as u32;
-        db_get().update_email(&email).await?;
+        exchange.mail = Some(email);
+        exchange.commit(db_get()).await?;
 
         let resp = sP_FE2CL_REP_PC_RECV_EMAIL_CANDY_SUCC {
             iEmailIndex: msg_index,
@@ -172,7 +186,7 @@ pub async fn email_receive_taros(
 pub async fn email_receive_item(
     pkt: Packet,
     clients: &ClientMap<'_>,
-    state: &mut ShardServerState,
+    shard: &std::sync::Arc<tokio::sync::Mutex<ShardServerState>>,
 ) -> FFResult<()> {
     let pkt: &sP_CL2FE_REQ_PC_RECV_EMAIL_ITEM = pkt.get()?;
     let msg_index = pkt.iEmailIndex;
@@ -180,7 +194,7 @@ pub async fn email_receive_item(
     let inven_slot = pkt.iSlotNum;
     let client = clients.get_sender();
     let pc_id = client.get_player_id()?;
-    let pc_uid = state.get_player(pc_id)?.get_uid();
+    let pc_uid = shard.lock().await.get_player(pc_id)?.get_uid();
 
     (async {
         if inven_slot < 0 || inven_slot >= SIZEOF_INVEN_SLOT as i32 {
@@ -198,7 +212,8 @@ pub async fn email_receive_item(
             )
         })?;
 
-        let player = state.get_player_mut(pc_id)?;
+        let mut exchange = prepare_claim(shard, client, pc_id, pc_uid).await?;
+        let player = &mut exchange.after[0];
         if player
             .get_item(ItemLocation::Inven, inven_slot as usize)?
             .is_some()
@@ -209,7 +224,8 @@ pub async fn email_receive_item(
             ));
         }
         player.set_item(ItemLocation::Inven, inven_slot as usize, Some(item))?;
-        db_get().update_email(&email).await?;
+        exchange.mail = Some(email);
+        exchange.commit(db_get()).await?;
 
         let resp = sP_FE2CL_REP_PC_RECV_EMAIL_ITEM_SUCC {
             iEmailIndex: msg_index,
@@ -235,13 +251,13 @@ pub async fn email_receive_item(
 pub async fn email_receive_item_all(
     pkt: Packet,
     clients: &ClientMap<'_>,
-    state: &mut ShardServerState,
+    shard: &std::sync::Arc<tokio::sync::Mutex<ShardServerState>>,
 ) -> FFResult<()> {
     let pkt: &sP_CL2FE_REQ_PC_RECV_EMAIL_ITEM_ALL = pkt.get()?;
     let msg_index = pkt.iEmailIndex;
     let client = clients.get_sender();
     let pc_id = client.get_player_id()?;
-    let pc_uid = state.get_player(pc_id)?.get_uid();
+    let pc_uid = shard.lock().await.get_player(pc_id)?.get_uid();
 
     (async {
         let mut email = get_email(pc_uid, msg_index).await?;
@@ -253,7 +269,8 @@ pub async fn email_receive_item_all(
             ));
         }
 
-        let player = state.get_player(pc_id)?;
+        let mut exchange = prepare_claim(shard, client, pc_id, pc_uid).await?;
+        let player = &mut exchange.after[0];
         if player.get_free_slots(ItemLocation::Inven) < num_attachments {
             return Err(FFError::build(
                 Severity::Warning,
@@ -267,12 +284,12 @@ pub async fn email_receive_item_all(
             let Some(item) = email.take_attachment(slot_num)? else {
                 continue;
             };
-            let player = state.get_player_mut(pc_id)?;
             let inven_slot = player.find_free_slot(ItemLocation::Inven)?;
             player.set_item(ItemLocation::Inven, inven_slot, Some(item))?;
             given.push((inven_slot as i32, item));
         }
-        db_get().update_email(&email).await?;
+        exchange.mail = Some(email);
+        exchange.commit(db_get()).await?;
 
         let resp = sP_FE2CL_REP_PC_RECV_EMAIL_ITEM_ALL_SUCC {
             iEmailIndex: msg_index,
@@ -296,12 +313,12 @@ pub async fn email_receive_item_all(
 pub async fn email_delete(
     pkt: Packet,
     clients: &ClientMap<'_>,
-    state: &mut ShardServerState,
+    shard: &std::sync::Arc<tokio::sync::Mutex<ShardServerState>>,
 ) -> FFResult<()> {
     let pkt: &sP_CL2FE_REQ_PC_DELETE_EMAIL = pkt.get()?;
     let msg_indices = pkt.iEmailIndexArray;
     let client = clients.get_sender();
-    let pc_uid = state.get_player(client.get_player_id()?)?.get_uid();
+    let pc_uid = shard.lock().await.get_player(client.get_player_id()?)?.get_uid();
 
     (async {
         db_get().delete_emails(pc_uid, &msg_indices).await?;
@@ -324,7 +341,7 @@ pub async fn email_delete(
 pub async fn email_send(
     pkt: Packet,
     clients: &ClientMap<'_>,
-    state: &mut ShardServerState,
+    shard: &std::sync::Arc<tokio::sync::Mutex<ShardServerState>>,
 ) -> FFResult<()> {
     let pkt: sP_CL2FE_REQ_PC_SEND_EMAIL = *pkt.get()?;
     let recipient_uid = pkt.iTo_PCUID;
@@ -334,7 +351,11 @@ pub async fn email_send(
     let mut error_code = ERROR_CODE_EMAIL_GENERIC;
     let result = (async {
         let db = db_get();
-        let player = state.get_player(pc_id)?;
+        let mut exchange = {
+            let state = shard.lock().await;
+            Exchange::new(shard, &[state.get_player(pc_id)?])
+        };
+        let player = &mut exchange.after[0];
         if player.trade_id.is_some() {
             return Err(FFError::build(Severity::Warning, "Cannot send mail while trading".to_string()));
         }
@@ -386,7 +407,6 @@ pub async fn email_send(
                 FFError::build(Severity::Warning, "Bad attachment item".to_string())
             })?;
 
-            let player = state.get_player(pc_id)?;
             let real = player
                 .get_item(ItemLocation::Inven, slot_num)?
                 .ok_or_else(|| {
@@ -426,7 +446,6 @@ pub async fn email_send(
         }
 
         let cost = get_email_cost(taros_attached, num_attachments);
-        let player = state.get_player(pc_id)?;
         if player.get_taros() < cost {
             return Err(FFError::build(
                 Severity::Warning,
@@ -446,7 +465,6 @@ pub async fn email_send(
             ));
         };
 
-        let player = state.get_player(pc_id)?;
         if (taros_attached > 0 || num_attachments > 0)
             && player.get_payzone_flag() != recipient.get_payzone_flag()
         {
@@ -469,21 +487,18 @@ pub async fn email_send(
         email.attachments = attachments;
         email.send_time = SystemTime::now();
 
-        if let Err(e) = db.send_email(&email).await {
-            return Err(e);
-        }
-
-        // The shard processes this handler exclusively. All fallible validation and
-        // database writes happened above, so commit the prepared inventory change now.
+        // Stage all changes on the snapshot. The database transaction also
+        // validates that the sender still owns the same wallet and slots.
         for (slot_num, item) in &taken {
-            let player = state.get_player_mut(pc_id)?;
             let slot = player.get_item_mut(ItemLocation::Inven, *slot_num)?;
             Item::split_items(slot, item.quantity).expect("validated attachment source");
         }
-        // charge postage only once the email is safely stored
-        let player = state.get_player_mut(pc_id)?;
         let new_taros = player.get_taros() - cost;
         player.set_taros(new_taros);
+        exchange.mail = Some(email);
+        exchange.commit(db).await?;
+        let player = &exchange.after[0];
+        let email = exchange.mail.as_ref().unwrap();
 
         let mut resp = sP_FE2CL_REP_PC_SEND_EMAIL_SUCC {
             iTo_PCUID: recipient_uid,
@@ -508,14 +523,13 @@ pub async fn email_send(
 
         // update the sender's inventory view for every slot we drew from
         for (slot_num, _) in &taken {
-            let player = state.get_player(pc_id)?;
             let remaining = *player.get_item(ItemLocation::Inven, *slot_num)?;
             send_give_item(client, *slot_num as i32, remaining);
         }
 
         // monitor event
         if let Some(login_server) = clients.get_login_server() {
-            let sender = state.get_player(pc_id)?;
+            let sender = player;
             let email_event = ffmonitor::EmailEvent {
                 from: sender.to_string(),
                 to: format!("{} {}", recipient.first_name, recipient.last_name),
@@ -538,7 +552,7 @@ pub async fn email_send(
         // ping the recipient if they happen to be on this shard.
         // the client handle is cloned out first so we don't hold a borrow of
         // the shard state across the DB await.
-        let recipient_client = state
+        let recipient_client = shard.lock().await
             .get_player_by_uid(recipient_uid)
             .and_then(|recipient| recipient.get_client());
         if let Some(recipient_client) = recipient_client {

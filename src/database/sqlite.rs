@@ -307,6 +307,49 @@ impl SqliteDatabase {
         Ok(())
     }
 
+    fn update_email_in(tx: &rusqlite::Transaction, email: &Email) -> FFResult<()> {
+        Self::exec_in(
+            tx,
+            "update_email",
+            &[
+                &email.pc_uid,
+                &email.msg_index,
+                &(email.read as Int),
+                &(email.has_attachments() as Int),
+                &(email.taros as Int),
+            ],
+        )?;
+        // rewrite the attachment set so claimed items disappear
+        Self::exec_in(tx, "clear_email_items", &[&email.pc_uid, &email.msg_index])?;
+        Self::save_email_items_sync(tx, email.pc_uid, email.msg_index, &email.attachments)?;
+        Ok(())
+    }
+
+    fn send_email_in(tx: &rusqlite::Transaction, email: &Email) -> FFResult<Int> {
+        let rows = Self::query(tx, "get_next_email_index", &[&email.pc_uid])?;
+        let msg_index: Int = rows.first().map_or(1, |row| row.get("NextIndex"));
+        Self::exec_in(
+            tx,
+            "save_email",
+            &[
+                &email.pc_uid,
+                &msg_index,
+                &(email.read as Int),
+                &(email.has_attachments() as Int),
+                &email.sender_uid,
+                &email.sender_first_name,
+                &email.sender_last_name,
+                &email.subject,
+                &email.body,
+                &(email.taros as Int),
+                &(util::get_timestamp_sec(email.send_time) as Int),
+                &(email.delete_time.map_or(0, util::get_timestamp_sec) as Int),
+            ],
+        )?;
+        Self::save_email_items_sync(tx, email.pc_uid, msg_index, &email.attachments)?;
+        Ok(msg_index)
+    }
+
     fn save_player_sync(tx: &rusqlite::Transaction, player: &Player) -> FFResult<()> {
         let pc_uid = player.get_uid();
         Self::exec_in(tx,"save_native_mission_state",&[&pc_uid,&player.native_stage.serialize()?])?;
@@ -529,6 +572,7 @@ impl SqliteDatabase {
         let first_use_bytes: Vec<u8> = row.get("FirstUseFlag");
         player_flags.tip_flags = Bitfield::from_bytes(&first_use_bytes, SIZEOF_TIP_FLAGS)?;
         player_flags.tutorial_flag = row.get::<Int>("TutorialFlag") != 0;
+        player_flags.payzone_flag = row.get::<Int>("PayZoneFlag") != 0;
         player_flags.name_check = (row.get::<Int>("NameCheck") as i8).try_into()?;
         player.flags = player_flags;
 
@@ -1044,6 +1088,27 @@ impl DbImpl for SqliteDatabase {
         }).await?
     }
 
+    async fn save_exchange(&self, exchange: &Exchange) -> FFResult<ExchangeResult> {
+        let conn = self.pool.get().await?;
+        let exchange = exchange.clone();
+        conn.interact(move |conn| -> FFResult<ExchangeResult> {
+            let tx = conn.transaction()?;
+            for player in &exchange.after {
+                Self::save_player_sync(&tx, player)?;
+            }
+            if let Some(email) = &exchange.mail {
+                if email.msg_index == 0 { Self::send_email_in(&tx, email)?; }
+                else { Self::update_email_in(&tx, email)?; }
+            }
+            let state = match exchange.validate() {
+                Ok(guard) => guard,
+                Err(reason) => return Ok(reason),
+            };
+            tx.commit()?;
+            Ok(ExchangeResult::Committed(state))
+        }).await?
+    }
+
     async fn save_players(&self, players: &[&Player]) -> FFResult<()> {
         let conn = self.pool.get().await?;
         let players: Vec<Player> = players.iter().map(|p| (*p).clone()).collect();
@@ -1117,20 +1182,7 @@ impl DbImpl for SqliteDatabase {
         let email = email.clone();
         conn.interact(move |conn| -> FFResult<()> {
             let tx = conn.transaction()?;
-            Self::exec_in(
-                &tx,
-                "update_email",
-                &[
-                    &email.pc_uid,
-                    &email.msg_index,
-                    &(email.read as Int),
-                    &(email.has_attachments() as Int),
-                    &(email.taros as Int),
-                ],
-            )?;
-            // rewrite the attachment set so claimed items disappear
-            Self::exec_in(&tx, "clear_email_items", &[&email.pc_uid, &email.msg_index])?;
-            Self::save_email_items_sync(&tx, email.pc_uid, email.msg_index, &email.attachments)?;
+            Self::update_email_in(&tx, &email)?;
             tx.commit()?;
             Ok(())
         })
@@ -1161,27 +1213,7 @@ impl DbImpl for SqliteDatabase {
         let email = email.clone();
         conn.interact(move |conn| -> FFResult<Int> {
             let tx = conn.transaction()?;
-            let rows = Self::query(&tx, "get_next_email_index", &[&email.pc_uid])?;
-            let msg_index: Int = rows.first().map_or(1, |row| row.get("NextIndex"));
-            Self::exec_in(
-                &tx,
-                "save_email",
-                &[
-                    &email.pc_uid,
-                    &msg_index,
-                    &(email.read as Int),
-                    &(email.has_attachments() as Int),
-                    &email.sender_uid,
-                    &email.sender_first_name,
-                    &email.sender_last_name,
-                    &email.subject,
-                    &email.body,
-                    &(email.taros as Int),
-                    &(util::get_timestamp_sec(email.send_time) as Int),
-                    &(email.delete_time.map_or(0, util::get_timestamp_sec) as Int),
-                ],
-            )?;
-            Self::save_email_items_sync(&tx, email.pc_uid, msg_index, &email.attachments)?;
+            let msg_index = Self::send_email_in(&tx, &email)?;
             tx.commit()?;
             Ok(msg_index)
         })

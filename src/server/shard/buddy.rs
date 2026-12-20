@@ -534,7 +534,7 @@ pub fn pc_buddy_warp(
 
 /// Blocks an existing buddy. The client keeps them in the list with the
 /// blocked flag set; the friendship itself is dissolved on both sides.
-pub async fn set_buddy_block(
+pub fn set_buddy_block(
     pkt: Packet,
     clients: &ClientMap<'_>,
     state: &mut ShardServerState,
@@ -576,7 +576,7 @@ pub async fn set_buddy_block(
 pub async fn set_pc_block(
     pkt: Packet,
     clients: &ClientMap<'_>,
-    state: &mut ShardServerState,
+    shard: &tokio::sync::Mutex<ShardServerState>,
 ) -> FFResult<()> {
     let pkt: &sP_CL2FE_REQ_SET_PC_BLOCK = pkt.get()?;
     let block_id = pkt.iBlock_ID;
@@ -585,6 +585,7 @@ pub async fn set_pc_block(
     let pc_id = client.get_player_id()?;
 
     (async {
+        let state = shard.lock().await;
         let player = state.get_player(pc_id)?;
         if player.get_uid() == block_uid {
             return Err(FFError::build(
@@ -601,12 +602,18 @@ pub async fn set_pc_block(
 
         // resolve the entry without holding a shared borrow of the state
         // across the DB await
+        let owner = player.get_uid();
         let cached = state.get_player_by_uid(block_uid).map(BuddyListEntry::new);
+        drop(state);
         let entry = match cached {
             Some(entry) => entry,
             None => lookup_buddy_entry(block_uid).await?,
         };
+        let mut state = shard.lock().await;
         let player = state.get_player_mut(pc_id)?;
+        if player.get_uid() != owner {
+            return Err(FFError::build(Severity::Warning, "Buddy list owner changed".into()));
+        }
         let slot_num = player.add_blocked_player(entry)?;
 
         let resp = sP_FE2CL_REP_SET_PC_BLOCK_SUCC {
@@ -630,7 +637,7 @@ pub async fn set_pc_block(
 
 /// Removes a buddy list entry. The client uses this for un-buddying *and*
 /// for unblocking, so we handle both.
-pub async fn remove_buddy(
+pub fn remove_buddy(
     pkt: Packet,
     clients: &ClientMap<'_>,
     state: &mut ShardServerState,

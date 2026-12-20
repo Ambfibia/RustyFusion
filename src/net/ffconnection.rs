@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     io::IoSlice,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -13,7 +12,7 @@ use tokio::{
     net::TcpStream,
     sync::{
         mpsc::{UnboundedReceiver, UnboundedSender},
-        Mutex, RwLock,
+        Mutex,
     },
 };
 
@@ -51,6 +50,8 @@ pub struct FFConnection<S: Send + 'static> {
     key: usize,
     sock: TcpStream,
     in_buf: Arc<PacketBuffer>,
+    header: [u8; PACKET_LENGTH_SIZE],
+    header_read: usize,
     out_buf: PacketBuffer,
     e_key: u64,
     fe_key: u64,
@@ -62,7 +63,7 @@ pub struct FFConnection<S: Send + 'static> {
     live_check: Option<(Duration, LiveCheckCallback)>,
     //
     client: FFClient,
-    clients: Arc<RwLock<HashMap<usize, FFClient>>>,
+    clients: super::ffserver::ClientRegistry,
     state: Arc<Mutex<S>>,
 }
 impl<S: Send + 'static> FFConnection<S> {
@@ -72,13 +73,15 @@ impl<S: Send + 'static> FFConnection<S> {
         client: FFClient,
         pkt_handler: PacketCallback<S>,
         live_check: Option<(Duration, LiveCheckCallback)>,
-        clients: Arc<RwLock<HashMap<usize, FFClient>>>,
+        clients: super::ffserver::ClientRegistry,
         state: Arc<Mutex<S>>,
     ) -> Self {
         Self {
             key,
             sock,
             in_buf: Arc::new(PacketBuffer::default()),
+            header: [0; PACKET_LENGTH_SIZE],
+            header_read: 0,
             out_buf: PacketBuffer::default(),
             e_key: DEFAULT_KEY,
             fe_key: DEFAULT_KEY,
@@ -160,7 +163,7 @@ impl<S: Send + 'static> FFConnection<S> {
                     }
                 }
                 Event::PacketReady(Ok(pkt)) => {
-                    let clients = self.clients.read().await;
+                    let clients = self.clients.read().await.clone();
                     if let Err(e) =
                         (self.pkt_handler)(pkt, self.key, &clients, self.state.clone()).await
                     {
@@ -276,11 +279,25 @@ impl<S: Send + 'static> FFConnection<S> {
         }
     }
 
+    async fn read_remaining(sock: &mut TcpStream, data: &mut [u8], cursor: &mut usize) -> FFResult<()> {
+        while *cursor < data.len() {
+            let count = sock.read(&mut data[*cursor..]).await?;
+            if count == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            *cursor += count;
+        }
+        Ok(())
+    }
+
     async fn read_next_packet(&mut self) -> FFResult<Packet> {
-        // read the size
-        let mut sz_buf: [u8; PACKET_LENGTH_SIZE] = [0; PACKET_LENGTH_SIZE];
-        self.sock.read_exact(&mut sz_buf).await?;
-        let sz = u32::from_le_bytes(sz_buf) as usize;
+        // select! may drop this future on any outgoing packet or heartbeat.
+        // read() is cancellation-safe. Both cursors belong to the connection.
+        if self.header_read == 0 {
+            Arc::make_mut(&mut self.in_buf).reset();
+        }
+        Self::read_remaining(&mut self.sock, &mut self.header, &mut self.header_read).await?;
+        let sz = u32::from_le_bytes(self.header) as usize;
         if sz > PACKET_BUFFER_SIZE {
             return Err(FFError::build_dc(
                 Severity::Warning,
@@ -295,9 +312,8 @@ impl<S: Send + 'static> FFConnection<S> {
         // otherwise clone-on-write
         let id = {
             let in_buf = Arc::make_mut(&mut self.in_buf);
-            in_buf.reset();
-            self.sock.read_exact(&mut in_buf.buf[..sz]).await?;
-            in_buf.cursor = sz;
+            Self::read_remaining(&mut self.sock, &mut in_buf.buf[..sz], &mut in_buf.cursor).await?;
+            self.header_read = 0;
             crypto::decrypt_payload(&mut in_buf.buf[..sz], self.e_key);
             if sz >= PACKET_ID_SIZE {
                 // The client stuffs a body checksum into the high bits of the
@@ -387,7 +403,38 @@ impl<S: Send + 'static> FFConnection<S> {
 mod tests {
     use super::*;
     use crate::net::{packet::sP_FE2LS_REQ_LIVE_CHECK, ClientMetadata};
-    use tokio::{net::TcpListener, sync::mpsc};
+    use std::collections::HashMap;
+    use tokio::{net::TcpListener, sync::{mpsc, RwLock}};
+
+    #[tokio::test]
+    async fn interrupted_header_and_payload_resume_at_the_next_byte() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, address) = listener.accept().await.unwrap();
+        let (commands, _incoming) = mpsc::unbounded_channel();
+        let client = FFClient::new(commands, ClientMetadata::new(address, Some(ClientType::LoginServer)));
+        let clients = Arc::new(RwLock::new(Arc::new(HashMap::from([(1, client.clone())]))));
+        let mut connection = FFConnection::new(1, socket, client,
+            |_, _, _, _| Box::pin(async { Ok(()) }), None, clients, Arc::new(Mutex::new(())));
+        let id = PacketID::P_LS2FE_REQ_LIVE_CHECK;
+        let mut body = [0; 8];
+        body[..4].copy_from_slice(&(id as u32).to_le_bytes());
+        crypto::encrypt_payload(&mut body, DEFAULT_KEY);
+        let header = (body.len() as u32).to_le_bytes();
+        for part in [&header[..2], &header[2..], &body[..3]] {
+            peer.write_all(part).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(40), connection.read_next_packet()).await.is_err());
+        }
+        assert_eq!(connection.header_read, header.len());
+        assert_eq!(connection.in_buf.cursor, 3);
+        peer.write_all(&body[3..]).await.unwrap();
+        peer.write_all(&header).await.unwrap();
+        peer.write_all(&body).await.unwrap();
+        for _ in 0..2 {
+            let packet = tokio::time::timeout(Duration::from_secs(2), connection.read_next_packet()).await.unwrap().unwrap();
+            assert_eq!(packet.id(), id);
+        }
+    }
 
     #[tokio::test]
     async fn first_service_heartbeat_waits_for_the_interval_and_uses_the_negotiated_key() {
@@ -397,7 +444,7 @@ mod tests {
         let (commands, incoming) = mpsc::unbounded_channel();
         // Outbound services have this type before their handshake completes.
         let client = FFClient::new(commands.clone(), ClientMetadata::new(address, Some(ClientType::LoginServer)));
-        let clients = Arc::new(RwLock::new(HashMap::from([(1, client.clone())])));
+        let clients = Arc::new(RwLock::new(Arc::new(HashMap::from([(1, client.clone())]))));
         let (events, mut event_rx) = mpsc::unbounded_channel();
         let mut connection = FFConnection::new(1, socket, client,
             |_, _, _, _| Box::pin(async { Ok(()) }),

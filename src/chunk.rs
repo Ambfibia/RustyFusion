@@ -122,6 +122,8 @@ impl ChunkMap {
 
 pub struct EntityMap {
     registry: HashMap<EntityID, RegistryEntry>,
+    tickable: HashSet<EntityID>,
+    players: HashSet<i32>,
     chunk_maps: HashMap<InstanceID, ChunkMap>,
     instances_to_cleanup: HashSet<InstanceID>,
     entities_to_cleanup: HashSet<EntityID>,
@@ -163,28 +165,19 @@ impl EntityMap {
     }
 
     pub fn get_tickable_ids(&self) -> impl Iterator<Item = EntityID> + '_ {
-        self.registry
-            .iter()
-            .filter_map(|(id, entry)| match entry.tick_mode {
-                TickMode::Always => Some(*id),
-                TickMode::Never => None,
-                TickMode::WhenLoaded => {
-                    match entry.chunk {
-                        Some(coords) => {
-                            if let Some(chunk) = self.get_chunk(coords) {
-                                if chunk.is_loaded() {
-                                    return Some(*id);
-                                }
-                            }
-                            None
-                        }
-                        // need to tick transient entities!
-                        // e.g. when a mob is dead it is off-screen, but
-                        // needs to tick or else it will never respawn
-                        None => Some(*id),
-                    }
-                }
-            })
+        self.tickable.iter().copied()
+    }
+
+    fn refresh_tick(&mut self, id: EntityID) {
+        let Some(entry) = self.registry.get(&id) else { return };
+        let active = match entry.tick_mode {
+            TickMode::Always => true,
+            TickMode::Never => false,
+            // Dead mobs awaiting respawn have no chunk.
+            TickMode::WhenLoaded => entry.chunk.is_none_or(|c| self.get_chunk(c).is_some_and(Chunk::is_loaded)),
+        };
+        if active { self.tickable.insert(id); }
+        else { self.tickable.remove(&id); }
     }
 
     pub fn get_entity_chunk(&self, id: EntityID) -> Option<ChunkCoords> {
@@ -204,29 +197,11 @@ impl EntityMap {
     }
 
     pub fn get_player_ids(&self) -> impl Iterator<Item = i32> + '_ {
-        self.registry.keys().filter_map(|id| {
-            if let EntityID::Player(pc_id) = id {
-                Some(*pc_id)
-            } else {
-                None
-            }
-        })
+        self.players.iter().copied()
     }
 
     pub fn find_players(&self, f: impl Fn(&Player) -> bool) -> Vec<i32> {
-        self.registry
-            .values()
-            .filter_map(|entry| {
-                let entity_id = entry.entity.get_id();
-                if let EntityID::Player(pc_id) = entity_id {
-                    let pc = self.get_entity(entity_id).unwrap();
-                    if f(pc) {
-                        return Some(pc_id);
-                    }
-                }
-                None
-            })
-            .collect()
+        self.get_player_ids().filter(|id| self.get_entity(EntityID::Player(*id)).is_some_and(&f)).collect()
     }
 
     pub fn get_npc_ids(&self) -> impl Iterator<Item = i32> + '_ {
@@ -381,10 +356,14 @@ impl EntityMap {
             tick_mode,
         };
         self.registry.insert(id, entry);
+        if let EntityID::Player(pc) = id { self.players.insert(pc); }
+        self.refresh_tick(id);
         id
     }
 
     pub fn untrack(&mut self, id: EntityID) -> Box<dyn Entity> {
+        if let EntityID::Player(pc) = id { self.players.remove(&pc); }
+        self.tickable.remove(&id);
         self.registry
             .remove(&id)
             .unwrap_or_else(|| {
@@ -408,6 +387,14 @@ impl EntityMap {
 
         let around_from = self.remove_from_chunk(id);
         let around_to = self.insert_into_chunk(id, to_chunk);
+        self.refresh_tick(id);
+        if matches!(id, EntityID::Player(_)) {
+            // Only cells entering or leaving this player's visibility can change
+            // activation. Check their final load counts to handle overlapping players.
+            for &other in around_from.symmetric_difference(&around_to) {
+                self.refresh_tick(other);
+            }
+        }
         if let Some(coords) = from_chunk {
             if to_chunk.is_none() && self.should_cleanup_instance(coords.i) {
                 self.instances_to_cleanup.insert(coords.i);
@@ -473,6 +460,7 @@ impl EntityMap {
             format!("Entity with ID {:?} doesn't exist", id),
         ))?;
         entry.tick_mode = tick_mode;
+        self.refresh_tick(id);
         Ok(())
     }
 
@@ -780,6 +768,8 @@ impl Default for EntityMap {
     fn default() -> Self {
         Self {
             registry: HashMap::new(),
+            tickable: HashSet::new(),
+            players: HashSet::new(),
             chunk_maps: HashMap::new(),
             instances_to_cleanup: HashSet::new(),
             entities_to_cleanup: HashSet::new(),
@@ -924,6 +914,33 @@ mod tests {
         map.track(Box::new(entity), TickMode::WhenLoaded);
         map.update(id, Some(chunk), false);
         (id, chunk)
+    }
+
+    #[test]
+    fn tick_membership_follows_visibility_respawn_and_mode() {
+        let mut map = EntityMap::default();
+        let pos = pos_for_chunk(64, 64);
+        let (npc, chunk) = place_entity(&mut map, MockEntity::new_npc(1, pos, default_instance()));
+        assert!(!map.get_tickable_ids().any(|id| id == npc));
+        let (a, _) = place_entity(&mut map, MockEntity::new_player(1, pos, default_instance()));
+        let (b, _) = place_entity(&mut map, MockEntity::new_player(2, pos, default_instance()));
+        map.update(a, None, false);
+        assert!(map.get_tickable_ids().any(|id| id == npc));
+        map.update(b, None, false);
+        assert!(!map.get_tickable_ids().any(|id| id == npc));
+        map.update(npc, None, false);
+        assert!(map.get_tickable_ids().any(|id| id == npc));
+        map.set_tick(npc, TickMode::Never).unwrap();
+        assert!(!map.get_tickable_ids().any(|id| id == npc));
+        map.set_tick(npc, TickMode::Always).unwrap();
+        map.update(npc, Some(chunk), false);
+        assert!(map.get_tickable_ids().any(|id| id == npc));
+        for id in [a, b, npc] {
+            map.update(id, None, false);
+            map.untrack(id);
+        }
+        assert_eq!(map.get_tickable_ids().count(), 0);
+        assert_eq!(map.get_player_ids().count(), 0);
     }
 
     #[test]

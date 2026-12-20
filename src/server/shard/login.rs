@@ -531,7 +531,13 @@ pub fn login_buddy_warp(
     Ok(())
 }
 
-pub async fn login_buddy_warp_succ(pkt: Packet, state: &mut ShardServerState) -> FFResult<()> {
+pub async fn login_buddy_warp_succ(
+    pkt: Packet,
+    shard: &tokio::sync::Mutex<ShardServerState>,
+) -> FFResult<()> {
+    let db = db_get();
+    let _snapshot = db.snapshots.write().await;
+    let state = shard.lock().await;
     let pkt: &sP_LS2FE_REP_BUDDY_WARP_SUCC = pkt.get()?;
     let player_pcuid = pkt.iFromPCUID;
     let player = state.get_player_by_uid(player_pcuid).ok_or_else(|| {
@@ -549,27 +555,29 @@ pub async fn login_buddy_warp_succ(pkt: Packet, state: &mut ShardServerState) ->
         )
     })?;
 
+    let mut saved = player.clone();
+    drop(state);
     async {
-        let player = state.get_player_mut(pc_id).unwrap();
-        player.set_instance_id(InstanceID {
+        let destination = InstanceID {
             map_num: pkt.iMapNum,
             channel_num: pkt.iChannelNum,
             instance_num: None,
-        });
-
-        player.set_position(Position {
-            x: pkt.iX,
-            y: pkt.iY,
-            z: pkt.iZ,
-        });
-
-        player.buddy_warp_available_at =
+        };
+        let position = Position { x: pkt.iX, y: pkt.iY, z: pkt.iZ };
+        saved.set_instance_id(destination);
+        saved.set_position(position);
+        saved.buddy_warp_available_at =
             Some(util::get_timestamp_sec(SystemTime::now()) + BUDDYWARP_INTERVAL);
+        db.save_player(&saved).await?;
 
-        let player_saved = player.clone();
-        let db = db_get();
-        log_if_failed(db.save_player(&player_saved).await);
-
+        let mut state = shard.lock().await;
+        let player = state.get_player_mut(pc_id)?;
+        if player.get_uid() != player_pcuid {
+            return Err(FFError::build(Severity::Warning, "Buddy warp player changed".into()));
+        }
+        player.set_instance_id(destination);
+        player.set_position(position);
+        player.buddy_warp_available_at = saved.buddy_warp_available_at;
         state.entity_map.update(EntityID::Player(pc_id), None, true);
 
         let other_shard_succ_pkt = sP_FE2CL_REP_PC_BUDDY_WARP_OTHER_SHARD_SUCC {
@@ -578,7 +586,7 @@ pub async fn login_buddy_warp_succ(pkt: Packet, state: &mut ShardServerState) ->
             iShardNum: pkt.iShardNum,
         };
 
-        let player = state.get_player_mut(pc_id).unwrap();
+        let player = state.get_player_mut(pc_id)?;
 
         let player_client = player.get_client().ok_or_else(|| {
             FFError::build(

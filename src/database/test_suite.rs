@@ -156,6 +156,8 @@ pub async fn test_player_save_reload<D: DbImpl>(db: &Database<D>) {
     // mutate then save
     let mut p = db.load_player(acc.id, uid).await.unwrap().unwrap();
     p.set_taros(12345);
+    assert!(!p.is_future_done());
+    p.set_future_done();
     assert_eq!(p.get_guide(), PlayerGuide::Computress);
     assert_eq!(p.get_guide_count(), 0);
     p.update_guide(PlayerGuide::Dexter);
@@ -170,6 +172,9 @@ pub async fn test_player_save_reload<D: DbImpl>(db: &Database<D>) {
     );
     assert_eq!(reloaded.get_guide(), PlayerGuide::Ben);
     assert_eq!(reloaded.get_guide_count(), 2);
+    assert!(reloaded.is_future_done());
+    let roster = db.load_players(acc.id).await.unwrap();
+    assert!(roster[0].is_future_done());
 }
 
 /// Post-ITEM_MOVE slot contents (equip, inventory, bank) survive a reload

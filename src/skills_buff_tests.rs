@@ -107,3 +107,68 @@ fn leech_serializes_capped_caster_heal_and_target_damage_in_exact_native_order()
     assert_eq!(size_of::<SkillResultLeech>(), 36); let heal = leech.heal; let damage = leech.damage;
     assert_eq!(({heal.eCT}, {heal.iID}, {heal.iHealHP}), (1, 1, 1)); assert_eq!({damage.iID}, 2000000194); assert!({damage.iDamage} > 0);
 }
+
+#[test]
+fn bounding_ball_queues_each_npc_drain_and_broadcasts_authoritative_hp() {
+    use crate::net::{ClientMessage, ClientMetadata, ClientType, FFClient};
+
+    tdata_init().unwrap();
+    let mut state = ShardServerState::default();
+    state.entity_map = Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut caster = player(1);
+    caster.set_client(FFClient::new(tx, ClientMetadata::new(
+        "127.0.0.1:39208".parse().unwrap(),
+        Some(ClientType::GameClient { account_id: 1, serial_key: 1, pc_id: Some(1) }),
+    )));
+    let pos = caster.get_position();
+    let chunk = caster.get_chunk_coords();
+    let source = state.entity_map.track(Box::new(caster), TickMode::Never);
+    state.entity_map.update(source, Some(chunk), false);
+
+    // Tick two Caterplugs explicitly so the second tick must retain the first drain.
+    for id in [10, 11] {
+        let npc = NPC::new(id, 274, pos, 0, chunk.i).unwrap();
+        let target = state.entity_map.track(Box::new(npc), TickMode::Never);
+        state.entity_map.update(target, Some(chunk), false);
+    }
+    let targets = [EntityID::NPC(10), EntityID::NPC(11)];
+    do_skill(source, &targets, tdata_get().get_skill(10).unwrap(), 0, &mut state).unwrap();
+    let max_hp = state.get_npc(10).unwrap().get_max_hp();
+    for id in [10, 11] {
+        assert!(state.get_npc(id).unwrap().has_buff(BuffID::BoundingBall, None));
+        NPC::tick(&mut state, id);
+        assert_eq!(state.get_npc(id).unwrap().get_hp(), max_hp);
+    }
+    assert_eq!(state.pending_buff_effects.len(), targets.len());
+    for (effect, expected) in state.pending_buff_effects.iter().zip(targets) {
+        assert!(matches!(effect, BuffEffect::DrainEntity {
+            target, source: Some(owner), percent_max_hp: 2,
+        } if *target == expected && *owner == source));
+    }
+
+    state.tick_entities(std::time::SystemTime::now());
+    assert!(state.pending_buff_effects.is_empty());
+    let loss = max_hp * 2 / 100;
+    for id in [10, 11] {
+        let npc = state.get_npc(id).unwrap();
+        assert_eq!(npc.get_hp(), max_hp - loss);
+        assert_eq!(npc.last_attacked_by, Some(source));
+    }
+    let mut hits = Vec::new();
+    while let Ok(ClientMessage::SendPacket(packet)) = rx.try_recv() {
+        if packet.id() != P_FE2CL_CHAR_TIME_BUFF_TIME_TICK {
+            continue;
+        }
+        assert_eq!(packet.read_bytes().len(), 4 + 12 + 20);
+        let mut reader = PacketReader::new(&packet);
+        let header = *reader.get_struct::<sP_FE2CL_CHAR_TIME_BUFF_TIME_TICK>().unwrap();
+        let result = *reader.get_struct::<sSkillResult_Damage>().unwrap();
+        assert_eq!(header.iTB_ID, BuffID::BoundingBall as i16);
+        assert_eq!(header.eCT, CharType::Mob as i32);
+        assert_eq!((result.eCT, result.iID), (header.eCT, header.iID));
+        assert_eq!((result.bProtected, result.iDamage, result.iHP), (0, loss, max_hp - loss));
+        hits.push(result.iID);
+    }
+    assert_eq!(hits, [10, 11]);
+}
