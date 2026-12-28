@@ -147,6 +147,12 @@ pub(crate) async fn open_test_sqlite(db_path: &str) -> Database<sqlite::SqliteDa
     Database::new(sqlite::SqliteDatabase::connect(&cfg.general).await.unwrap())
 }
 
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) async fn init_isolated_test_db(path: &str) {
+    DB.set(open_test_sqlite(path).await)
+        .expect("isolated database fixture needs a fresh test process");
+}
+
 // A trade or mail transfer writes the participating players and optional mail
 // in one transaction. Revalidate under the shard lock immediately before COMMIT.
 // Never wait for the shard while holding a DB transaction (other handlers may
@@ -269,8 +275,9 @@ define_db_api! {
     find_account_from_player(&self, pc_uid: BigInt) -> Option<Account>;
     create_account(&self, username: &str, password_hashed: &str) -> Account;
     change_account_level(&self, acc_id: BigInt, new_level: Int) -> ();
-    ban_account(&self, acc_id: BigInt, banned_until: SystemTime, ban_reason: &str) -> ();
-    unban_account(&self, acc_id: BigInt) -> ();
+    // Missing account is a command result, not a connection failure to retry.
+    ban_account(&self, acc_id: BigInt, banned_until: SystemTime, ban_reason: &str) -> bool;
+    unban_account(&self, acc_id: BigInt) -> bool;
     init_player(&self, acc_id: BigInt, player: &Player) -> ();
     update_player_appearance(&self, player: &Player) -> ();
     update_selected_player(&self, acc_id: BigInt, slot_num: Int) -> ();
@@ -282,6 +289,7 @@ define_db_api! {
     save_exchange(&self, exchange: &Exchange) -> ExchangeResult;
     load_player(&self, acc_id: BigInt, pc_uid: BigInt) -> Option<Player>;
     load_players(&self, acc_id: BigInt) -> Vec<Player>;
+    has_other_past_player(&self, acc_id: BigInt, pc_uid: BigInt) -> bool;
     delete_player(&self, pc_uid: BigInt) -> ();
     //
     get_unread_email_count(&self, pc_uid: BigInt) -> Int;

@@ -109,6 +109,28 @@ fn self_offer_and_replayed_accept_cannot_corrupt_trade() {
     assert_eq!(state.ongoing_trades.len(), 1);
 }
 #[test]
+fn failed_accept_after_moving_apart_releases_both_clients_for_retry() {
+    let (mut state, clients, mut a, mut b) = fixture();
+    let start = state.get_player(2).unwrap().get_position();
+    offer(&mut state, &clients, 2).unwrap();
+    drain(&mut b);
+    state.get_player_mut(2).unwrap().set_position(Position {
+        x: start.x + RANGE_INTERACT as i32 + 1,
+        ..start
+    });
+    assert!(accept(&mut state, &clients).is_err());
+    assert_eq!(drain(&mut a)[0].id(), P_FE2CL_REP_PC_TRADE_OFFER_ABORT);
+    assert_eq!(drain(&mut b)[0].id(), P_FE2CL_REP_PC_TRADE_OFFER_ABORT);
+    assert!(state.get_player(1).unwrap().trade_offered_to.is_none());
+    assert!(state.ongoing_trades.is_empty());
+
+    state.get_player_mut(2).unwrap().set_position(start);
+    offer(&mut state, &clients, 2).unwrap();
+    accept(&mut state, &clients).unwrap();
+    assert_eq!(state.ongoing_trades.len(), 1);
+}
+
+#[test]
 fn decline_cancel_and_late_accept_leave_inventory_intact() {
     let (mut state, clients, mut a, mut b) = fixture();
     offer(&mut state, &clients, 2).unwrap();
@@ -240,6 +262,90 @@ fn accepted_cancel_and_missing_context_are_safe() {
     assert!(trade_confirm_cancel(request, &ClientMap::new(1, &clients), &mut state).is_err());
 }
 
+#[test]
+fn vehicle_check_during_trade_keeps_unexpired_items_and_both_offers_locked() {
+    let (mut state, clients, mut a, mut b) = fixture();
+    let now = std::time::SystemTime::now();
+    let mut vehicle = Item::new(ItemType::Vehicle, ID_KND_HOVERBOARD);
+    let slot = EQUIP_SLOT_VEHICLE as usize;
+    let player = state.get_player_mut(1).unwrap();
+    player.set_item(ItemLocation::Equip, slot, Some(vehicle)).unwrap();
+    vehicle.set_expiry_time(now + std::time::Duration::from_secs(180));
+    player.set_item(ItemLocation::Inven, 0, Some(vehicle)).unwrap();
+    player.set_item(ItemLocation::Bank, 0, Some(vehicle)).unwrap();
+
+    offer(&mut state, &clients, 2).unwrap();
+    accept(&mut state, &clients).unwrap();
+    let id = state.get_player(1).unwrap().trade_id.unwrap();
+    drain(&mut a);
+    drain(&mut b);
+    for secs in [0, 60, 120] {
+        state.check_for_expired_vehicles(now + std::time::Duration::from_secs(secs));
+    }
+
+    assert!(state.ongoing_trades.contains_key(&id));
+    assert_eq!(state.get_player(2).unwrap().trade_id, Some(id));
+    let player = state.get_player_mut(1).unwrap();
+    assert_eq!(player.trade_id, Some(id));
+    assert!(player.get_item_mut(ItemLocation::Inven, 0).is_err());
+    assert_eq!(*player.get_item(ItemLocation::Inven, 0).unwrap(), Some(vehicle));
+    assert_eq!(*player.get_item(ItemLocation::Bank, 0).unwrap(), Some(vehicle));
+    assert!(player.get_item(ItemLocation::Equip, slot).unwrap().is_some());
+    assert!(drain(&mut a).is_empty());
+    assert!(drain(&mut b).is_empty());
+}
+
+#[test]
+fn vehicle_expiry_cancels_both_sides_without_spending_an_offer_and_allows_retry() {
+    let (mut state, clients, mut a, mut b) = fixture();
+    let now = std::time::SystemTime::now();
+    let slot = EQUIP_SLOT_VEHICLE as usize;
+    let traded = item();
+    let player = state.get_player_mut(1).unwrap();
+    let mut vehicle = Item::new(ItemType::Vehicle, ID_KND_HOVERBOARD);
+    vehicle.set_expiry_time(now);
+    player.set_item(ItemLocation::Inven, 1, Some(vehicle)).unwrap();
+    vehicle.set_expiry_time(now + std::time::Duration::from_secs(60));
+    player.set_item(ItemLocation::Equip, slot, Some(vehicle)).unwrap();
+    player.set_item(ItemLocation::Inven, 0, Some(traded)).unwrap();
+    player.vehicle_speed = Some(1200);
+
+    for secs in [1, 61] {
+        offer(&mut state, &clients, 2).unwrap();
+        accept(&mut state, &clients).unwrap();
+        let id = state.get_player(1).unwrap().trade_id.unwrap();
+        let trade = state.ongoing_trades.get_mut(&id).unwrap();
+        trade.add_inventory_item(1, 0, 0, 1, traded).unwrap();
+        trade.set_taros(2, 25).unwrap();
+        assert!(!trade.lock_in(1).unwrap());
+        drain(&mut a);
+        drain(&mut b);
+
+        state.check_for_expired_vehicles(now + std::time::Duration::from_secs(secs));
+        assert!(state.ongoing_trades.is_empty());
+        for pc_id in [1, 2] {
+            let player = state.get_player(pc_id).unwrap();
+            assert!(player.trade_id.is_none());
+            assert_eq!(player.get_taros(), 1000);
+            assert_eq!(*player.get_item(ItemLocation::Inven, 0).unwrap(), (pc_id == 1).then_some(traded));
+        }
+        let player = state.get_player(1).unwrap();
+        let mounted = secs == 1;
+        assert!(player.get_item(ItemLocation::Inven, 1).unwrap().is_none());
+        assert_eq!(*player.get_item(ItemLocation::Equip, slot).unwrap(), mounted.then_some(vehicle));
+        assert_eq!(player.vehicle_speed.is_some(), mounted);
+        let owner = drain(&mut a);
+        let peer = drain(&mut b);
+        for packets in [&owner, &peer] {
+            assert_eq!(packets[0].id(), P_FE2CL_REP_PC_TRADE_CONFIRM_CANCEL);
+        }
+        assert_eq!(owner[1].id(), P_FE2CL_PC_DELETE_TIME_LIMIT_ITEM);
+        assert_eq!(owner.iter().any(|p| p.id() == P_FE2CL_PC_VEHICLE_OFF_SUCC), !mounted);
+        assert_eq!(peer.iter().any(|p| p.id() == P_FE2CL_PC_STATE_CHANGE), !mounted);
+        assert_eq!(peer.iter().any(|p| p.id() == P_FE2CL_PC_EQUIP_CHANGE), !mounted);
+    }
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn repeated_completed_trades_survive_later_ticks_and_database_reload() {
@@ -251,6 +357,11 @@ async fn repeated_completed_trades_survive_later_ticks_and_database_reload() {
     let mut accounts = Vec::new();
     let traded = item();
     state.get_player_mut(1).unwrap().set_item(ItemLocation::Inven, 0, Some(traded)).unwrap();
+    state.get_player_mut(1).unwrap().set_item(
+        ItemLocation::Equip,
+        EQUIP_SLOT_VEHICLE as usize,
+        Some(Item::new(ItemType::Vehicle, ID_KND_HOVERBOARD)),
+    ).unwrap();
     for (id, name) in [(1, "From"), (2, "To")] {
         let account = db.create_account(&format!("repeat_{id}"), "isolated-test-hash").await.unwrap();
         let player = state.get_player_mut(id).unwrap();
@@ -264,6 +375,7 @@ async fn repeated_completed_trades_survive_later_ticks_and_database_reload() {
         let mut state = shard.lock().await;
         offer(&mut state, &clients, 2).unwrap();
         accept(&mut state, &clients).unwrap();
+        state.check_for_expired_vehicles(started + std::time::Duration::from_secs(round * 60));
         let sender = if round % 2 == 0 { 1 } else { 2 };
         let request = sP_CL2FE_REQ_PC_TRADE_ITEM_REGISTER {
             iID_Request: sender, iID_From: 1, iID_To: 2,

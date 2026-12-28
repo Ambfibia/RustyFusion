@@ -1,18 +1,14 @@
-use std::{
-    cmp::min,
-    time::{Duration, SystemTime},
-};
+use std::{cmp::min, time::SystemTime};
 
 use rand::random;
 
 use crate::{
-    config::config_get,
     defines::*,
-    entity::{Combatant, Entity, EntityID},
+    entity::{Combatant, Entity, EntityID, Player},
     enums::*,
     error::*,
     helpers,
-    item::Item,
+    item::{vehicle_rental_duration, Item, VendorData},
     net::{
         packet::{PacketID::*, *},
         ClientMap, FFClient,
@@ -48,13 +44,21 @@ pub fn item_move(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState)
     // slots, so a rejected move can never leave either slot cleared.
     let mut item_from = *player.get_item(location_from, slot_from)?;
     let mut item_to = *player.get_item(location_to, slot_to)?;
-    let moved = (location_from, slot_from) != (location_to, slot_to);
+    let mut moved = (location_from, slot_from) != (location_to, slot_to);
     if moved {
+        let original = (item_from, item_to);
         Item::transfer_items(&mut item_from, &mut item_to)?;
-        validate_equip_slot(location_from, slot_from, &item_from)?;
-        validate_equip_slot(location_to, slot_to, &item_to)?;
-        player.set_item(location_from, slot_from, item_from)?;
-        player.set_item(location_to, slot_to, item_to)?;
+        if can_place_item(player, location_from, slot_from, &item_from)?
+            && can_place_item(player, location_to, slot_to, &item_to)?
+        {
+            player.set_item(location_from, slot_from, item_from)?;
+            player.set_item(location_to, slot_to, item_to)?;
+        } else {
+            // 0104 has no ITEM_MOVE_FAIL. Acknowledge the original pair so the
+            // client can clear the pending move without broadcasting an equip.
+            (item_from, item_to) = original;
+            moved = false;
+        }
     }
 
     // Each (location, slot, item) triple is that slot's post-move content.
@@ -130,12 +134,17 @@ fn slot_index(slot_num: i32) -> FFResult<usize> {
 
 /// Mirrors OpenFusion's itemMoveHandler: slots 0-6 take their own item type,
 /// the secondary hand slot takes weapons and the vehicle slot takes vehicles.
-fn validate_equip_slot(location: ItemLocation, slot_num: usize, item: &Option<Item>) -> FFResult<()> {
+fn can_place_item(
+    player: &Player,
+    location: ItemLocation,
+    slot_num: usize,
+    item: &Option<Item>,
+) -> FFResult<bool> {
     let Some(item) = item else {
-        return Ok(());
+        return Ok(true);
     };
     if location != ItemLocation::Equip {
-        return Ok(());
+        return Ok(true);
     }
     let fits = match slot_num as u32 {
         EQUIP_SLOT_HAND_EX => item.ty == ItemType::Hand,
@@ -148,7 +157,7 @@ fn validate_equip_slot(location: ItemLocation, slot_num: usize, item: &Option<It
             format!("Item {:?} can't be equipped in slot {}", item, slot_num),
         ));
     }
-    Ok(())
+    item.can_equip_combined(player)
 }
 
 /// Rejects bank slots that don't exist.
@@ -201,110 +210,49 @@ pub fn item_combination(
     let pkt: &sP_CL2FE_REQ_PC_ITEM_COMBINATION = pkt.get()?;
     (|| {
         let player = state.get_player_mut(client.get_player_id()?)?;
-        if pkt.iCostumeItemSlot==pkt.iStatItemSlot || pkt.iCashItemSlot1!=0 || pkt.iCashItemSlot2!=0 || player.trade_id.is_some() {
-            return Err(FFError::build(Severity::Warning,"Invalid Croc Pot slots or active trade".to_owned()));
-        }
-
-        let looks_item = player
-            .get_item(ItemLocation::Inven, pkt.iCostumeItemSlot as usize)?
-            .as_ref()
-            .ok_or(FFError::build(
-                Severity::Warning,
-                format!("Costume item (slot {}) empty", pkt.iCostumeItemSlot),
-            ))?;
-        let looks_item_stats = looks_item.get_stats()?;
-        let looks_item_rarity = looks_item_stats.rarity.ok_or(FFError::build(
-            Severity::Warning,
-            format!("Costume item has no rarity: {:?}", looks_item),
-        ))?;
-
-        let stats_item = player
-            .get_item(ItemLocation::Inven, pkt.iStatItemSlot as usize)?
-            .as_ref()
-            .ok_or(FFError::build(
-                Severity::Warning,
-                format!("Stats item (slot {}) empty", pkt.iStatItemSlot),
-            ))?;
-        if looks_item.ty!=stats_item.ty || !(0..=3).contains(&(looks_item.ty as i32)) {
-            return Err(FFError::build(Severity::Warning,"Croc Pot requires matching equipment types".to_owned()));
-        }
-        let stats_item_stats = stats_item.get_stats()?;
-        let stats_item_rarity = stats_item_stats.rarity.ok_or(FFError::build(
-            Severity::Warning,
-            format!("Stats item has no rarity: {:?}", stats_item),
-        ))?;
-
-        let level_gap = (looks_item_stats.required_level - stats_item_stats.required_level).abs();
-        let rarity_gap = (looks_item_rarity - stats_item_rarity).unsigned_abs();
-        if rarity_gap > 3 {
+        let style_slot = slot_index(pkt.iCostumeItemSlot)?;
+        let stats_slot = slot_index(pkt.iStatItemSlot)?;
+        if style_slot == stats_slot
+            || pkt.iCashItemSlot1 != 0
+            || pkt.iCashItemSlot2 != 0
+            || player.trade_id.is_some()
+        {
             return Err(FFError::build(
                 Severity::Warning,
-                format!("Rarity gap {} larger than 3", rarity_gap),
+                "Invalid Croc Pot slots or active trade".to_owned(),
             ));
         }
 
-        let crocpot_data = tdata_get().get_crocpot_data(level_gap)?;
-        let cost = looks_item_stats.buy_price.checked_mul(crocpot_data.price_multiplier_looks)
-            .and_then(|looks| stats_item_stats.buy_price.checked_mul(crocpot_data.price_multiplier_stats).and_then(|stats|looks.checked_add(stats)))
-            .ok_or_else(||FFError::build(Severity::Warning,"Croc Pot cost overflow".to_owned()))?;
-        if player.get_taros() < cost {
-            return Err(FFError::build(
+        let ingredient = |slot| {
+            player.get_item(ItemLocation::Inven, slot)?.ok_or_else(|| {
+                FFError::build(Severity::Warning, format!("Croc Pot slot {slot} is empty"))
+            })
+        };
+        let style = ingredient(style_slot)?;
+        let stats = ingredient(stats_slot)?;
+        let (cost, chance) = style.crocpot_recipe(&stats, player.style.unwrap_or_default().gender)?;
+        let balance = player.get_taros().checked_sub(cost).ok_or_else(|| {
+            FFError::build(
                 Severity::Warning,
-                format!(
-                    "Not enough taros to perform combination ({} < {})",
-                    player.get_taros(),
-                    cost
-                ),
-            ));
-        }
-        let taros_left = player.set_taros(player.get_taros() - cost);
+                format!("Not enough taros to perform combination ({} < {cost})", player.get_taros()),
+            )
+        })?;
 
-        let looks_item = player
-            .set_item(ItemLocation::Inven, pkt.iCostumeItemSlot as usize, None)
-            .unwrap()
-            .unwrap();
-        let stats_item = player
-            .set_item(ItemLocation::Inven, pkt.iStatItemSlot as usize, None)
-            .unwrap()
-            .unwrap();
-
-        let success_chance =
-            crocpot_data.base_chance * crocpot_data.rarity_diff_multipliers[rarity_gap as usize];
-        let roll: f32 = random();
-        let succeeded = roll < success_chance;
-        if succeeded {
-            // set the appearance of the stats item
-            let combined_item = looks_item.combine_stats(&stats_item);
-
-            // put it back (where the looks item came from, since that's what the client expects)
-            player
-                .set_item(
-                    ItemLocation::Inven,
-                    pkt.iCostumeItemSlot as usize,
-                    Some(combined_item),
-                )
-                .unwrap();
+        // Only a successful roll changes either slot. An accepted attempt always costs Taros.
+        let succeeded = random::<f32>() < chance;
+        let result = if succeeded {
+            let combined = style.combine_stats(&stats);
+            player.set_item(ItemLocation::Inven, style_slot, Some(combined))?;
+            player.set_item(ItemLocation::Inven, stats_slot, None)?;
+            combined
         } else {
-            // put the items back
-            player
-                .set_item(
-                    ItemLocation::Inven,
-                    pkt.iCostumeItemSlot as usize,
-                    Some(looks_item),
-                )
-                .unwrap();
-            player
-                .set_item(
-                    ItemLocation::Inven,
-                    pkt.iStatItemSlot as usize,
-                    Some(stats_item),
-                )
-                .unwrap();
-        }
+            style
+        };
+        let taros_left = player.set_taros(balance);
 
         let resp = sP_FE2CL_REP_PC_ITEM_COMBINATION_SUCC {
             iNewItemSlot: pkt.iCostumeItemSlot,
-            sNewItem: (*player.get_item(ItemLocation::Inven, pkt.iCostumeItemSlot as usize)?).into_proto(),
+            sNewItem: Some(result).into_proto(),
             iStatItemSlot: pkt.iStatItemSlot,
             iCashItemSlot1: pkt.iCashItemSlot1,
             iCashItemSlot2: pkt.iCashItemSlot2,
@@ -458,10 +406,17 @@ pub fn vendor_table_update(pkt: Packet, client: &FFClient, state: &ShardServerSt
         let pkt: &sP_CL2FE_REQ_PC_VENDOR_TABLE_UPDATE = pkt.get()?;
         validate_vendor(client, state, pkt.iNPC_ID, pkt.iVendorID)?;
 
-        let vendor_data = tdata_get().get_vendor_data(pkt.iVendorID)?;
-        let resp = sP_FE2CL_REP_PC_VENDOR_TABLE_UPDATE_SUCC {
-            item: vendor_data.as_arr_for(Some(state.get_player(client.get_player_id()?)?))?,
+        let tables = tdata_get();
+        let item = match tables.get_vendor_data(pkt.iVendorID) {
+            Ok(stock) => stock.as_arr_for(Some(state.get_player(client.get_player_id()?)?))?,
+            // XDT marks some shopkeepers (including Holosuits) as vendors without
+            // listing products. They still accept sales and buybacks.
+            Err(_) if tables.get_npc_stats(pkt.iVendorID)?.service_category == 2 => {
+                VendorData::new(pkt.iVendorID).as_arr()?
+            }
+            Err(error) => return Err(error),
         };
+        let resp = sP_FE2CL_REP_PC_VENDOR_TABLE_UPDATE_SUCC { item };
 
         client.send_packet(P_FE2CL_REP_PC_VENDOR_TABLE_UPDATE_SUCC, &resp);
         Ok(())
@@ -494,6 +449,9 @@ pub fn vendor_item_buy(
             Severity::Warning,
             "Tried to buy nothing".to_string(),
         ))?;
+        if is_battery_pack(item.ty, item.id) {
+            return Err(FFError::build(Severity::Warning, "Battery packs require a battery purchase".into()));
+        }
         let stats = item.get_stats()?;
         validate_vendor_quantity(item.quantity as i32, stats.max_stack_size.max(1))?;
         if pkt.Item.iOpt & !0xffff != 0 {
@@ -501,10 +459,11 @@ pub fn vendor_item_buy(
         }
         validate_vendor_destination(state.get_player(client.get_player_id()?)?, pkt.iInvenSlotNum)?;
         if item.ty == ItemType::Vehicle {
-            // set expiration date
-            let duration_min = config_get().shard.vehicle_duration.get();
-            let duration_sec = Duration::from_secs(duration_min * 60);
-            let expires = time + duration_sec;
+            let expires = time
+                .checked_add(vehicle_rental_duration()?)
+                .filter(|end| end.duration_since(SystemTime::UNIX_EPOCH)
+                    .is_ok_and(|d| d.as_secs() <= i32::MAX as u64))
+                .ok_or_else(|| FFError::build(Severity::Warning, "Vehicle expiry exceeds 0104 limits".into()))?;
             item.set_expiry_time(expires);
         }
 
@@ -713,20 +672,30 @@ pub fn vendor_item_restore_buy(
     })
 }
 
+const BATTERY_TYPE_BOOST: i16 = 3;
+const BATTERY_TYPE_POTION: i16 = 4;
+
+fn is_battery_pack(ty: ItemType, id: i16) -> bool {
+    ty == ItemType::General && matches!(id, BATTERY_TYPE_BOOST | BATTERY_TYPE_POTION)
+}
+
 pub fn vendor_battery_buy(
     pkt: Packet,
     client: &FFClient,
     state: &mut ShardServerState,
 ) -> FFResult<()> {
-    const BATTERY_TYPE_BOOST: i16 = 3;
-    const BATTERY_TYPE_POTION: i16 = 4;
-
     (|| {
         let pkt: &sP_CL2FE_REQ_PC_VENDOR_BATTERY_BUY = pkt.get()?;
         validate_vendor(client, state, pkt.iNPC_ID, pkt.iVendorID)?;
 
         let battery_type = pkt.Item.iID;
-        let mut quantity = u32::try_from(pkt.Item.iOpt).ok().filter(|n| *n > 0)
+        if pkt.Item.iType != ItemType::General as i16
+            || !is_battery_pack(ItemType::General, battery_type)
+            || !tdata_get().get_vendor_data(pkt.iVendorID)?.has_item(battery_type, ItemType::General)
+        {
+            return Err(FFError::build(Severity::Warning, "Battery unavailable at this vendor".into()));
+        }
+        let mut quantity = u32::try_from(pkt.Item.iOpt).ok().filter(|n| (1..=100).contains(n))
             .and_then(|n| n.checked_mul(100))
             .ok_or_else(|| FFError::build(Severity::Warning, "Invalid battery quantity".into()))?;
 
@@ -1100,9 +1069,8 @@ fn use_gumball(
 /// Error code the client shows when a bank is locked behind a membership card.
 const ERROR_CODE_BANK_NO_MEMBERSHIP: i32 = 2;
 
-/// Which bank a banker NPC opens, and the membership card it requires.
-/// The main bank (0) has no banker of its own and no card.
-fn bank_for_npc_type(npc_type: i32) -> Option<(usize, i16)> {
+/// Extra banks use fixed storage identities, independent of the card's shop slot.
+fn membership_bank(npc_type: i32) -> Option<(usize, i16)> {
     match npc_type {
         TYPE_GOLD_BANKER => Some((1, ID_GOLD_MEMBERSHIP_CARD)),
         TYPE_EMERALD_BANKER => Some((2, ID_EMERALD_MEMBERSHIP_CARD)),
@@ -1129,8 +1097,7 @@ pub fn bank_open(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState)
             if !npc.interactable || !npc.visible_to(state.get_player(pc_id)?) {
                 return Err(FFError::build(Severity::Warning, "Banker is unavailable".into()));
             }
-            let npc_type = state.get_npc(npc_id)?.ty;
-            match bank_for_npc_type(npc_type) {
+            match membership_bank(npc.ty) {
                 Some((bank_num, card_id)) => {
                     let player = state.get_player(pc_id)?;
                     if !player.has_item_anywhere(ItemType::General, card_id) {
@@ -1144,8 +1111,13 @@ pub fn bank_open(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState)
                     }
                     bank_num
                 }
-                // any other NPC just opens the ordinary bank
-                None => 0,
+                // The ordinary Morbucks tellers and a single location marker
+                // share bank 0. Other mission markers are not bank services.
+                None if npc.ty == 686 || tdata_get().get_npc_stats(npc.ty)?.service_category == 12 => 0,
+                None => return Err(FFError::build(
+                    Severity::Warning,
+                    format!("NPC {} does not offer banking", npc.ty),
+                )),
             }
         };
 
@@ -1187,6 +1159,14 @@ pub fn bank_close(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState
 #[cfg(test)]
 mod vendor_contract_tests {
     use super::*;
+    #[test]
+    fn battery_packs_do_not_include_weapons_or_other_general_items() {
+        for id in [3, 4] {
+            assert!(is_battery_pack(ItemType::General, id));
+            assert!(!is_battery_pack(ItemType::Hand, id));
+        }
+        assert!(!is_battery_pack(ItemType::General, 119));
+    }
     #[test]
     fn invalid_sale_counts_never_reach_the_split_or_currency_mutation() {
         for count in [-1, 0, 2, 65536] { assert!(validate_vendor_quantity(count, 1).is_err()); }

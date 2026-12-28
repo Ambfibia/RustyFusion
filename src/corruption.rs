@@ -122,7 +122,7 @@ pub fn corruption_damage(skill: &Skill, npc_level: i16) -> i32 {
 /// whether a windup started.
 pub fn try_begin(npc_id: i32, state: &mut ShardServerState) -> FFResult<bool> {
     let npc = state.get_npc(npc_id)?;
-    if npc.corruption.is_some() || npc.is_dead() {
+    if npc.corruption.is_some() || npc.eruption.is_some() || npc.is_dead() {
         return Ok(false);
     }
     let Some(corruption) = tdata_get().get_npc_stats(npc.ty)?.corruption else {
@@ -138,7 +138,7 @@ pub fn try_begin(npc_id: i32, state: &mut ShardServerState) -> FFResult<bool> {
     let Ok(player) = state.get_player(pc_id) else {
         return Ok(false);
     };
-    if player.is_dead() {
+    if player.is_dead() || player.invulnerable {
         return Ok(false);
     }
     let target_pos = player.get_position();
@@ -191,9 +191,14 @@ pub fn is_interrupted(npc_id: i32, state: &ShardServerState) -> bool {
     let Ok(stats) = tdata_get().get_npc_stats(npc.ty) else {
         return true;
     };
+    // The AI leashes a patrolling mob to the point where it acquired its
+    // target. Its original table spawn can be far outside the fight.
+    let origin = npc.combat_origin.unwrap_or(npc.spawn_position);
     player.is_dead()
+        || player.invulnerable
         || player.get_chunk_coords().i != npc.get_chunk_coords().i
-        || player.get_position().distance_to(&npc.spawn_position) > stats.combat_range
+        || npc.get_position().distance_to(&origin) > stats.combat_range
+        || player.get_position().distance_to(&origin) > stats.combat_range
 }
 
 /// Ends a windup: lands the HIT, or cancels it if it was interrupted.
@@ -239,7 +244,6 @@ fn resolve(npc_id: i32, pending: PendingCorruption, state: &mut ShardServerState
     let player = state.get_player_mut(pc_id)?;
     let outcome = corruption_outcome(pending.style, Combatant::get_style(&*player));
     let active_slot = player.get_active_nano_slot().map_or(-1, |slot| slot as i16);
-    let mut nano_deactive = false;
     let (hit_flag, damage) = match outcome {
         CorruptionOutcome::NoNano => (HF_BIT_STYLE_TIE, full_damage),
         CorruptionOutcome::Tie => (HF_BIT_STYLE_TIE, 0),
@@ -251,9 +255,7 @@ fn resolve(npc_id: i32, pending: PendingCorruption, state: &mut ShardServerState
         }
         CorruptionOutcome::Lose => {
             let nano = player.get_active_nano_mut().unwrap();
-            let stamina = nano.get_stamina() - LOSE_STAMINA;
-            nano_deactive = stamina < 0;
-            nano.set_stamina(stamina);
+            nano.set_stamina(nano.get_stamina() - LOSE_STAMINA);
             (HF_BIT_STYLE_LOSE, full_damage)
         }
     };
@@ -261,6 +263,13 @@ fn resolve(npc_id: i32, pending: PendingCorruption, state: &mut ShardServerState
         .get_active_nano()
         .map_or((0, 0), |nano| (nano.get_id(), nano.get_stamina()));
     let dealt = player.take_damage(damage, Some(npc_eid));
+    // Keep the struck Nano's identity in HIT but remove its passive effect
+    // immediately, even if the drain used exactly the remaining stamina.
+    let nano_deactive = outcome == CorruptionOutcome::Lose && nano_stamina == 0;
+    if nano_deactive {
+        crate::entity::Player::dismiss_exhausted_nano(state, pc_id);
+    }
+    let player = state.get_player(pc_id)?;
 
     let result = sCAttackResult {
         eCT: CharType::Player as i32,
@@ -376,7 +385,9 @@ fn counter_hit(pc_id: i32, npc_id: i32, state: &mut ShardServerState) -> FFResul
     state
         .entity_map
         .for_each_around(EntityID::Player(pc_id), |c| {
-            c.send_payload(bcast.clone());
+            if c.get_player_id().ok() != Some(pc_id) {
+                c.send_payload(bcast.clone());
+            }
         });
     Ok(())
 }

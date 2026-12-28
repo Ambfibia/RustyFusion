@@ -30,7 +30,8 @@ impl FFPacket for sTargetNpcId {}
 struct sTargetPcId { iPC_ID: i32 }
 impl FFPacket for sTargetPcId {}
 
-const MAX_TARGETS: usize = 3;
+// XDT self-area powers can reach four targets, including the caster for heals.
+const MAX_TARGETS: usize = 4;
 
 const BATTERY_BASE_COST: u32 = 6;
 
@@ -97,7 +98,7 @@ pub fn pc_attack_npcs(
     let pc_id = clients.get_sender().get_player_id()?;
     let request = *pkt.get::<sP_CL2FE_REQ_PC_ATTACK_NPCs>()?;
     let count = request.iNPCCnt as usize;
-    if count == 0 || count > MAX_PROJECTILE_TARGETS || pkt.read_bytes().len() != 8 + count*4 {
+    if count > MAX_PROJECTILE_TARGETS || pkt.read_bytes().len() != 8 + count*4 {
         return Err(invalid_weapon("Malformed NPC attack targets"));
     }
     let mut reader = PacketReader::new(&pkt); reader.get_struct::<sP_CL2FE_REQ_PC_ATTACK_NPCs>()?;
@@ -146,10 +147,21 @@ fn commit_weapon_attack(
     let (mode, range, count, delay) = weapon_rules(player)?;
     if matches!(mode, Some(WeaponTargetMode::Rocket | WeaponTargetMode::Grenade)) { return Err(invalid_weapon("Projectile weapon requires fire/hit transaction")); }
     weapon_available(player, delay, received_at)?;
+    // A missed swing/shot has no result records. Relay the ordinary 0104
+    // animation to observers without changing HP, battery, combo or combat mode.
+    if !chars && targets.is_empty() && player.get_equipped()[EQUIP_SLOT_HAND as usize].is_some() {
+        state.get_player_mut(pc_id)?.last_weapon_attack = Some(received_at);
+        let miss = sP_FE2CL_PC_ATTACK_NPCs { iPC_ID: pc_id, iNPCCnt: 0 };
+        state.entity_map.for_each_around(EntityID::Player(pc_id), |client| {
+            client.send_packet(P_FE2CL_PC_ATTACK_NPCs, &miss);
+        });
+        return Ok(());
+    }
     let cost = validate_weapon_targets(pc_id, targets, range, count, state)?;
     let player = state.get_player_mut(pc_id)?;
     let charged = player.consume_weapon_boosts(cost); player.last_weapon_attack = Some(received_at);
-    skills::do_basic_attack(EntityID::Player(pc_id), targets, charged, AttackContext { char_targets: chars, ..Default::default() }, state)
+    skills::do_basic_attack(EntityID::Player(pc_id), targets, charged,
+        AttackContext { weapon: mode, char_targets: chars, ..Default::default() }, state)
 }
 
 pub fn nano_skill_use(
@@ -180,26 +192,14 @@ pub fn nano_skill_use(
         ));
     };
 
-    let skill_cost = skill.costs[skill_level];
     if player.is_dead() || player.skyway_ride.is_some() || player.vehicle_speed.is_some()
-        || skill.passive || !nano.skill_is_ready()
+        || skill.passive || nano.get_stamina() <= 0 || !nano.skill_is_ready()
         || [BuffID::Stun, BuffID::Sleep, BuffID::KnockDown].iter().any(|id| player.has_buff(*id, None)) {
         return Err(FFError::build(
             Severity::Warning,
             "Nano skill is not available".to_owned(),
         ));
     }
-    let nano_stamina = nano.get_stamina();
-    if nano_stamina < skill_cost {
-        return Err(FFError::build(
-            Severity::Warning,
-            format!(
-                "{} tried to use a nano skill without enough stamina ({} needed, {} available)",
-                player, skill_cost, nano_stamina
-            ),
-        ));
-    }
-
     let group_id = player.get_group_id();
     let caster_instance = player.instance_id;
     let request_len = pkt.read_bytes().len();
@@ -209,20 +209,13 @@ pub fn nano_skill_use(
     let pkt_copy = *pkt;
     let target_count = pkt.iTargetCnt as usize;
     // Reject the complete frame before effects, including truncated/trailing tails.
-    if target_count > MAX_TARGETS
+    if target_count > MAX_TARGETS || target_count > skill.target_count
         || request_len != 4 + size_of::<sP_CL2FE_REQ_NANO_SKILL_USE>() + target_count * 4
     {
         return Err(FFError::build(
             Severity::Warning,
             "Invalid Nano skill target count".to_owned(),
         ));
-    }
-
-    // The accepted single-Recall rows use m_iEffectTarget=Self even where
-    // m_iTargetType says NPC. Like OpenFusion's matchTargets, resolve self
-    // before reading ordinary targets; the original client sends none.
-    if skill.skill_type == SkillType::Recall && skill.targeting_type == SkillTargetType::SelfTarget {
-        return finish_nano_skill(&pkt_copy, &[EntityID::Player(pc_id)], skill, skill_level, clients, state);
     }
 
     // Group skills (group heal, group recall, group phoenix) come in with no
@@ -243,6 +236,13 @@ pub fn nano_skill_use(
         return finish_nano_skill(&pkt_copy, &target_ids, skill, skill_level, clients, state);
     }
 
+    // OpenFusion matchTargets resolves Group before Self (Group Recall has
+    // both). Personal heals, mobility and Recall always affect the caster,
+    // including single Recall rows whose target type says NPC.
+    if skill.targeting_type == SkillTargetType::SelfTarget {
+        return finish_nano_skill(&pkt_copy, &[player.get_id()], skill, skill_level, clients, state);
+    }
+
     if target_count == 0 {
         return Ok(());
     }
@@ -261,10 +261,10 @@ pub fn nano_skill_use(
             TargetType::CasterPC => player.get_id(),
         };
 
-        if skill.targeting_type == SkillTargetType::None {
+        if target_ids.contains(&target_id) || skill.targeting_type == SkillTargetType::None {
             return Err(FFError::build(
                 Severity::Warning,
-                "Nano skill has no targeting type".to_owned(),
+                "Invalid Nano skill target".to_owned(),
             ));
         }
 
@@ -273,12 +273,21 @@ pub fn nano_skill_use(
 
     if skill.target_type == TargetType::HostileNPCs {
         validate_nano_attack_targets(player, &pkt_copy, &target_ids, skill, state)?;
+    } else if skill.targeting_type == SkillTargetType::SelfArea {
+        // A local Heal includes the caster. An ally can move away or leave
+        // between selection and arrival without cancelling the caster's heal.
+        if !target_ids.contains(&player.get_id()) {
+            return Err(FFError::build(Severity::Warning, "Missing Nano heal caster".into()));
+        }
+        target_ids.retain(|id| state.get_combatant(*id).is_ok_and(|target| {
+            !target.is_dead() && target.get_chunk_coords().i == caster_instance
+                && distance(player.get_position(), target.get_position()) <= f64::from(skill.range)
+        }));
     }
     finish_nano_skill(&pkt_copy, &target_ids, skill, skill_level, clients, state)
 }
 
 /// Validate the entire hostile target set before applying any damage/debuff.
-/// Target/TargetArea are the accepted single and splash Nano attack branches.
 fn validate_nano_attack_targets(
     player: &crate::entity::Player,
     pkt: &sP_CL2FE_REQ_NANO_SKILL_USE,
@@ -290,14 +299,23 @@ fn validate_nano_attack_targets(
     if ids.is_empty() || ids.len() > skill.target_count {
         return Err(invalid());
     }
-    let mut seen = std::collections::HashSet::new();
+    let origin = player.get_position();
     for id in ids {
         let target = state.get_combatant(*id)?;
-        if !seen.insert(*id)
-            || target.is_dead()
+        if target.is_dead()
             || target.get_team() != CombatantTeam::Mob
             || target.get_chunk_coords().i != player.instance_id
         {
+            return Err(invalid());
+        }
+        // The cone direction is the client's facing direction. It isn't
+        // transmitted, and the first target can be anywhere within the cone.
+        let range = match skill.targeting_type {
+            SkillTargetType::Cone => skill.cast_range,
+            SkillTargetType::SelfArea => skill.range,
+            _ => continue,
+        };
+        if !npc_target_in_range(origin, target, range, skill.targeting_type)? {
             return Err(invalid());
         }
     }
@@ -312,13 +330,13 @@ fn validate_nano_attack_targets(
             return Err(invalid());
         }
         let focus = state.get_combatant(focus)?;
-        if !nano_target_in_range(player.get_position(), focus, skill.cast_range)? {
+        if !npc_target_in_range(origin, focus, skill.cast_range, SkillTargetType::Target)? {
             return Err(invalid());
         }
         if skill.targeting_type == SkillTargetType::TargetArea {
             for id in ids {
                 let target = state.get_combatant(*id)?;
-                if !nano_target_in_range(focus.get_position(), target, skill.range)? {
+                if !npc_target_in_range(focus.get_position(), target, skill.range, skill.targeting_type)? {
                     return Err(invalid());
                 }
             }
@@ -327,21 +345,36 @@ fn validate_nano_attack_targets(
     Ok(())
 }
 
-fn nano_target_in_range(origin: Position, target: &dyn Combatant, range: u32) -> FFResult<bool> {
+fn npc_target_in_range(
+    origin: Position,
+    target: &dyn Combatant,
+    range: u32,
+    mode: SkillTargetType,
+) -> FFResult<bool> {
     let npc = target
         .as_any()
         .downcast_ref::<crate::entity::NPC>()
         .unwrap();
     let stats = crate::tabledata::tdata_get().get_npc_stats(npc.ty)?;
     // Native targeting includes the NPC body extent in protocol centiunits.
-    let extent = f64::from(stats.radius).max(f64::from(stats.height) * 0.5);
+    let height = f64::from(stats.height);
+    let extent = f64::from(stats.radius).max(height * 0.5);
     let pos = target.get_position();
-    let delta = [
-        f64::from(pos.x) - f64::from(origin.x),
-        f64::from(pos.y) - f64::from(origin.y),
-        f64::from(pos.z) - f64::from(origin.z),
-    ];
-    Ok(delta.into_iter().map(|v| v * v).sum::<f64>().sqrt() < f64::from(range) + extent)
+    let dx = f64::from(pos.x) - f64::from(origin.x);
+    let dy = f64::from(pos.y) - f64::from(origin.y);
+    let dz = f64::from(pos.z) - f64::from(origin.z);
+    let vertical = match mode {
+        // NpcContainer measures from the player's midpoint to the closest
+        // point on the mob's upright segment. Coordinates are centiunits.
+        SkillTargetType::Cone => 80.0_f64.clamp(dz, dz + height) - 80.0,
+        SkillTargetType::SelfArea => dz + height * 0.5,
+        // Accept the original body center and the existing feet-based splash
+        // boundary while replicas interpolate between server positions.
+        SkillTargetType::TargetArea => dz.abs().min((dz + height * 0.5).abs()),
+        _ => dz,
+    };
+    let limit = f64::from(range) + extent;
+    Ok(dx * dx + dy * dy + vertical * vertical < limit * limit)
 }
 
 /// Runs a nano skill against already-resolved targets and sends the
@@ -389,7 +422,8 @@ fn finish_nano_skill(
         ))?;
 
     let nano_stamina = nano.get_stamina();
-    nano.set_stamina(nano_stamina - skill_cost);
+    // Retrobution allows one last cast with any positive remainder.
+    nano.set_stamina(nano_stamina - skill_cost.min(nano_stamina));
     nano.start_skill_cooldown(skill.cooldown);
 
     let target_cnt = results.len() as i32;
@@ -400,7 +434,8 @@ fn finish_nano_skill(
     let skill_type = skill.skill_type as i32;
 
     if results.is_empty() {
-        if nano_deactive { state.get_player_mut(pc_id)?.deactivate_nano(); }
+        if nano_deactive { crate::entity::Player::dismiss_exhausted_nano(state, pc_id); }
+        state.get_player(pc_id)?.send_status_tick();
         return Ok(()); // no invalid empty NANO_SKILL_USE_SUCC
     }
 
@@ -494,15 +529,30 @@ fn finish_nano_skill(
     }
 
     if let Some(pkt) = log_if_failed(bcast_builder.build()) {
-        state
-            .entity_map
-            .for_each_around(EntityID::Player(pc_id), |c| {
-                c.send_payload(pkt.clone());
-            });
+        // The caster has already received SUCC. Repeating the broadcast there
+        // replays the skill effects and sound. Group Recall is group-only.
+        let caster = EntityID::Player(pc_id);
+        let mut recipients = if skill.skill_type == SkillType::RecallGroup {
+            std::collections::HashSet::new()
+        } else {
+            state.entity_map.get_around_entity(caster)
+        };
+        if skill.target_type == TargetType::CasterPC {
+            // Group heals and Phoenix also reach members outside visual range.
+            recipients.extend(target_ids);
+        }
+        recipients.remove(&caster);
+        for recipient in recipients {
+            if let EntityID::Player(id) = recipient {
+                if let Some(client) = state.entity_map.get_entity_raw(EntityID::Player(id)).and_then(Entity::get_client) {
+                    client.send_payload(pkt.clone());
+                }
+            }
+        }
     }
 
     if nano_deactive {
-        state.get_player_mut(pc_id)?.deactivate_nano();
+        crate::entity::Player::dismiss_exhausted_nano(state, pc_id);
     }
 
     Ok(())
@@ -674,6 +724,7 @@ fn fire_projectile(
         instance_id: player.instance_id,
         effect_area: weapon_stats.effect_area,
         target_count: weapon_stats.target_count,
+        attack_range: weapon_stats.attack_range,
         travel_range: (f64::from(weapon_stats.attack_range) * flight_time.as_secs_f64()).ceil() as u32 + 250,
     };
 
@@ -777,7 +828,8 @@ pub fn pc_projectile_hit(pkt: Packet, clients: &ClientMap, state: &mut ShardServ
         return Err(invalid_weapon("Projectile instance or target count does not match its launch"));
     }
     let hit = Position::new(request.iX, request.iY, request.iZ);
-    if distance(projectile.start_pos, hit) > f64::from(projectile.travel_range) {
+    let travelled = distance(projectile.start_pos, hit);
+    if travelled > f64::from(projectile.travel_range) {
         return Err(invalid_weapon("Projectile impact is beyond its flight envelope"));
     }
     if matches!(projectile.kind, ProjectileKind::Rocket(_)) {
@@ -798,7 +850,7 @@ pub fn pc_projectile_hit(pkt: Packet, clients: &ClientMap, state: &mut ShardServ
         let npc = state.get_npc(target.iID)?;
         if target._unused != 0 || !seen.insert(target.iID) || npc.is_dead() || npc.get_team() != CombatantTeam::Mob
             || npc.instance_id != projectile.instance_id || !npc.visible_to(state.get_player(pc_id)?)
-            || !nano_target_in_range(hit, npc, projectile.effect_area)? {
+            || !npc_target_in_range(hit, npc, projectile.effect_area, SkillTargetType::Target)? {
             return Err(invalid_weapon("Invalid projectile blast target"));
         }
         targets.push(EntityID::NPC(target.iID));
@@ -806,7 +858,22 @@ pub fn pc_projectile_hit(pkt: Packet, clients: &ClientMap, state: &mut ShardServ
     // Commit only after the complete hit frame and all claimed targets pass.
     state.get_player_mut(pc_id)?.remove_projectile(request.iBulletID);
     if targets.is_empty() { return Ok(()); }
-    skills::do_basic_attack(EntityID::Player(pc_id), &targets, projectile.charged,
-        AttackContext { power: Some((projectile.single_power, projectile.multi_power)),
-            projectile: Some((request.iBulletID, projectile.into())), ..Default::default() }, state)
+    let attack = projectile_attack(request.iBulletID, projectile, travelled);
+    skills::do_basic_attack(EntityID::Player(pc_id), &targets, projectile.charged, attack, state)
+}
+
+pub(super) fn projectile_attack(slot: i8, projectile: Projectile, travelled: f64) -> AttackContext {
+    // A weapon swap during flight must not change the family, reach or damage.
+    let (mode, rocket_bonus) = match projectile.kind {
+        ProjectileKind::Rocket(_) => (WeaponTargetMode::Rocket,
+            (travelled / f64::from(projectile.attack_range.max(1))).min(1.0)),
+        ProjectileKind::Grenade => (WeaponTargetMode::Grenade, 0.0),
+    };
+    AttackContext {
+        weapon: Some(mode),
+        rocket_bonus,
+        power: Some((projectile.single_power, projectile.multi_power)),
+        projectile: Some((slot, projectile.into())),
+        ..Default::default()
+    }
 }

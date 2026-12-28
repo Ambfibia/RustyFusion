@@ -4,7 +4,7 @@ use crate::{
     chunk::{ChunkCoords, InstanceID, TickMode},
     defines::*,
     entity::{Entity, Player},
-    enums::{ItemLocation, ItemType},
+    enums::{ItemLocation, ItemType, PlayerGuide},
     item::Item,
     net::{
         packet::{Packet, PacketID::*, *},
@@ -14,7 +14,7 @@ use crate::{
     tabledata::tdata_init,
 };
 
-use super::item::item_move;
+use super::item::{bank_open, item_combination, item_move};
 
 type Rx = tokio::sync::mpsc::UnboundedReceiver<ClientMessage>;
 
@@ -338,6 +338,158 @@ fn same_slot_and_repeated_requests_neither_lose_nor_duplicate() {
 }
 
 #[test]
+fn crocpot_level_one_shirt_equips_and_unequips_without_losing_appearance() {
+    let (mut state, clients, mut owner, mut observer) = fixture();
+    state.get_player_mut(1).unwrap().set_level(1).unwrap();
+    let combined = shirt(67).combine_stats(&shirt(67));
+    put(&mut state, ItemLocation::Equip, UB as usize, None);
+    put(&mut state, ItemLocation::Inven, 43, Some(combined));
+    for (from, to, equipped) in [
+        ((INV, 43), (EQ, UB), Some(combined)),
+        ((EQ, UB), (INV, 43), None),
+    ] {
+        let before = server_view(&state);
+        assert!(mv(&mut state, &clients, from, to));
+        let packets = drain(&mut owner);
+        let expected_changes = vec![(1, UB, equipped)];
+        assert_eq!(client_view(before.0, before.1, &packets), server_view(&state));
+        assert_eq!(equip_changes(&packets), expected_changes);
+        assert_eq!(equip_changes(&drain(&mut observer)), expected_changes);
+        assert_eq!(get(&state, ItemLocation::Equip, UB as usize), equipped);
+        let inventory = get(&state, ItemLocation::Inven, 43);
+        assert_eq!(inventory, equipped.is_none().then_some(combined));
+        let wire: sItemBase = equipped.or(inventory).into_proto();
+        assert_eq!((wire.iID, wire.iOpt), (67, 67 << 16));
+    }
+}
+
+#[test]
+fn crocpot_equipping_uses_style_gender_and_guide_but_stat_level() {
+    let (mut state, clients, mut owner, mut observer) = fixture();
+    let player = state.get_player_mut(1).unwrap();
+    player.style = Some(Default::default()); // male
+    player.set_level(1).unwrap();
+    player.restore_guide(PlayerGuide::Computress, 0).unwrap();
+    for restricted in [
+        shirt(107).combine_stats(&shirt(67)), // girls' style
+        shirt(45).combine_stats(&shirt(67)),  // Edd's style
+        shirt(67).combine_stats(&shirt(68)),  // level 24 stats
+    ] {
+        put(&mut state, ItemLocation::Equip, UB as usize, Some(shirt(67)));
+        put(&mut state, ItemLocation::Inven, 43, Some(restricted));
+        let before = server_view(&state);
+        for (from, to) in [((INV, 43), (EQ, UB)), ((EQ, UB), (INV, 43))] {
+            assert!(mv(&mut state, &clients, from, to));
+            let packets = drain(&mut owner);
+            assert_eq!(packets.len(), 1);
+            assert_eq!(packets[0].id(), P_FE2CL_PC_ITEM_MOVE_SUCC);
+            assert_eq!(client_view(before.0, before.1, &packets), before);
+            assert_eq!(server_view(&state), before);
+            assert!(drain(&mut observer).is_empty());
+        }
+    }
+
+    state.get_player_mut(1).unwrap().restore_guide(PlayerGuide::Edd, 1).unwrap();
+    for allowed in [
+        shirt(45).combine_stats(&shirt(67)),  // correct guide
+        shirt(68).combine_stats(&shirt(67)),  // starter stats on a level 24 style
+        shirt(67).combine_stats(&shirt(107)), // girls' stats on a unisex style
+    ] {
+        put(&mut state, ItemLocation::Inven, 43, Some(allowed));
+        assert!(mv(&mut state, &clients, (INV, 43), (EQ, UB)));
+        assert_eq!(get(&state, ItemLocation::Equip, UB as usize), Some(allowed));
+    }
+}
+
+#[test]
+fn crocpot_equipment_swaps_intact_with_same_id_in_both_directions() {
+    let (mut state, clients, mut owner, _observer) = fixture();
+    let combined = shirt(67).combine_stats(&shirt(68));
+    let ordinary = shirt(68);
+    let other = shirt(69).combine_stats(&ordinary);
+
+    for (from, to) in [(combined, ordinary), (ordinary, combined), (combined, other)] {
+        put(&mut state, ItemLocation::Inven, 40, Some(from));
+        put(&mut state, ItemLocation::Inven, 41, Some(to));
+        let before = server_view(&state);
+        assert!(mv(&mut state, &clients, (INV, 40), (INV, 41)));
+        assert_eq!(get(&state, ItemLocation::Inven, 40), Some(to));
+        assert_eq!(get(&state, ItemLocation::Inven, 41), Some(from));
+        assert_eq!(
+            client_view(before.0, before.1, &drain(&mut owner)),
+            server_view(&state)
+        );
+    }
+}
+
+fn crocpot_request(style: i32, stats: i32) -> Packet {
+    Packet::new(
+        P_CL2FE_REQ_PC_ITEM_COMBINATION,
+        &sP_CL2FE_REQ_PC_ITEM_COMBINATION {
+            iCostumeItemSlot: style,
+            iStatItemSlot: stats,
+            iCashItemSlot1: 0,
+            iCashItemSlot2: 0,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn crocpot_declines_preserve_inventory_and_wallet_and_echo_both_slots() {
+    let (mut state, clients, mut owner, _observer) = fixture();
+    let weapon = |id| Item::new(ItemType::Hand, id);
+    for (style, stats, wallet) in [
+        (shirt(67), shirt(68), 2462), // one Taro short
+        (shirt(67), weapon(1), 50000),
+        (weapon(1), weapon(38), 50000), // thrown vs melee
+        (shirt(67), shirt(45), 50000), // mentor donor
+        (shirt(67), shirt(45).combine_stats(&shirt(68)), 50000),
+        (shirt(67), shirt(561), 50000), // unsupported rarity gap
+        (stack(3), stack(4), 50000),
+    ] {
+        let player = state.get_player_mut(1).unwrap();
+        player.set_taros(wallet);
+        put(&mut state, ItemLocation::Inven, 40, Some(style));
+        put(&mut state, ItemLocation::Inven, 41, Some(stats));
+        let before = server_view(&state);
+        assert!(item_combination(crocpot_request(40, 41), &clients[&1], &mut state).is_err());
+        assert_eq!(server_view(&state), before);
+        assert_eq!(state.get_player(1).unwrap().get_taros(), wallet);
+        let packets = drain(&mut owner);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].id(), P_FE2CL_REP_PC_ITEM_COMBINATION_FAIL);
+        let fail = packets[0].get::<sP_FE2CL_REP_PC_ITEM_COMBINATION_FAIL>().unwrap();
+        assert_eq!((fail.iCostumeItemSlot, fail.iStatItemSlot), (40, 41));
+    }
+}
+
+#[test]
+fn crocpot_recombination_charges_the_appearance_and_reports_the_real_result() {
+    let (mut state, clients, mut owner, _observer) = fixture();
+    let style = shirt(67).combine_stats(&shirt(68));
+    let stats = shirt(69);
+    state.get_player_mut(1).unwrap().set_taros(948);
+    put(&mut state, ItemLocation::Inven, 40, Some(style));
+    put(&mut state, ItemLocation::Inven, 41, Some(stats));
+    item_combination(crocpot_request(40, 41), &clients[&1], &mut state).unwrap();
+    let packets = drain(&mut owner);
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].id(), P_FE2CL_REP_PC_ITEM_COMBINATION_SUCC);
+    let reply = packets[0].get::<sP_FE2CL_REP_PC_ITEM_COMBINATION_SUCC>().unwrap();
+    assert_eq!((reply.iNewItemSlot, reply.iStatItemSlot, reply.iCandy), (40, 41, 0));
+    assert_eq!(state.get_player(1).unwrap().get_taros(), 0);
+    let (expected, donor) = match reply.iSuccessFlag {
+        1 => (shirt(67).combine_stats(&stats), None),
+        0 => (style, Some(stats)),
+        _ => panic!("invalid combination result"),
+    };
+    assert_eq!(get(&state, ItemLocation::Inven, 40), Some(expected));
+    assert_eq!(get(&state, ItemLocation::Inven, 41), donor);
+    assert_eq!(Option::<Item>::try_from_proto(reply.sNewItem).unwrap(), Some(expected));
+}
+
+#[test]
 fn stacking_preserves_total_quantity() {
     let (mut state, clients, mut owner, _observer) = fixture();
     put(&mut state, ItemLocation::Inven, 0, Some(stack(15)));
@@ -363,6 +515,405 @@ fn trading_player_cannot_move_and_keeps_items() {
     assert!(!mv(&mut state, &clients, (INV, 9), (EQ, UB)));
     assert_eq!(server_view(&state), before);
     assert!(drain(&mut owner).is_empty());
+}
+
+#[test]
+fn golden_pickup_and_coco_purchase_open_in_the_inventory_slot() {
+    use super::{
+        egg::shiny_pickup,
+        item::{item_chest_open, vendor_battery_buy, vendor_item_buy, vendor_start, vendor_table_update},
+    };
+    use crate::entity::{Egg, NPC};
+
+    let (mut state, clients, mut owner, _observer) = fixture();
+    let player = state.get_player_mut(1).unwrap();
+    player.set_level(36).unwrap();
+    let pos = player.get_position();
+    let instance = player.instance_id;
+    let chunk = player.get_chunk_coords();
+    let open = |state: &mut ShardServerState, slot: usize, chest_id| {
+        let chest = get(state, ItemLocation::Inven, slot);
+        assert_eq!(chest, Some(Item::new(ItemType::Chest, chest_id)));
+        let pkt = Packet::new(
+            P_CL2FE_REQ_ITEM_CHEST_OPEN,
+            &sP_CL2FE_REQ_ITEM_CHEST_OPEN {
+                eIL: INV,
+                iSlotNum: slot as i32,
+                ChestItem: chest.into_proto(),
+            },
+        )
+        .unwrap();
+        item_chest_open(pkt, &clients[&1], state).unwrap();
+        get(state, ItemLocation::Inven, slot).unwrap()
+    };
+    for level in 1..=36 {
+        let id = state.entity_map.gen_next_egg_id();
+        let egg = Egg::new(id, 16 + level, pos, instance, false);
+        let eid = state.entity_map.track(Box::new(egg), TickMode::Never);
+        state.entity_map.update(eid, Some(chunk), false);
+        let slot = state
+            .get_player(1)
+            .unwrap()
+            .find_free_slot(ItemLocation::Inven)
+            .unwrap();
+        let pickup = || {
+            Packet::new(
+                P_CL2FE_REQ_SHINY_PICKUP,
+                &sP_CL2FE_REQ_SHINY_PICKUP { iShinyID: id },
+            )
+            .unwrap()
+        };
+        let sender = ClientMap::new(1, &clients);
+        shiny_pickup(pickup(), &sender, &mut state).unwrap();
+        assert!(!state.get_egg(id).unwrap().is_live());
+        assert!(shiny_pickup(pickup(), &sender, &mut state).is_err());
+        let reward = open(&mut state, slot, 180 + level as i16);
+        assert!(
+            (reward.ty as i16) < 7
+                || (reward.ty == ItemType::General && !(119..=121).contains(&reward.id))
+        );
+        put(&mut state, ItemLocation::Inven, slot, None);
+    }
+
+    let mut battery_purchases = [false; 2];
+    for vendor in [
+        656, 687, 790, 981, 1025, 1766, 1767, 1905, 2476, 2577, 2582, 2656, 2657, 2658, 2659,
+        2660, 2662, 2679, 2681, 2683, 2688, 2693, 2813, 2818, 2824, 3213, 3214, 3215, 3216,
+        3217, 3218, 3311, 3394, 3411, 3412, 3429, 3475,
+    ] {
+        let id = state.entity_map.gen_next_npc_id();
+        let npc = NPC::new(id, vendor, pos, 0, instance).unwrap();
+        state.entity_map.track(Box::new(npc), TickMode::Always);
+        drain(&mut owner);
+        let start = Packet::new(
+            P_CL2FE_REQ_PC_VENDOR_START,
+            &sP_CL2FE_REQ_PC_VENDOR_START {
+                iNPC_ID: id,
+                iVendorID: vendor,
+            },
+        )
+        .unwrap();
+        vendor_start(start, &clients[&1], &mut state).unwrap();
+        let update = Packet::new(
+            P_CL2FE_REQ_PC_VENDOR_TABLE_UPDATE,
+            &sP_CL2FE_REQ_PC_VENDOR_TABLE_UPDATE {
+                iNPC_ID: id,
+                iVendorID: vendor,
+            },
+        )
+        .unwrap();
+        vendor_table_update(update, &clients[&1], &state).unwrap();
+        let replies = drain(&mut owner);
+        assert_eq!(replies[0].id(), P_FE2CL_REP_PC_VENDOR_START_SUCC);
+        assert_eq!(replies[1].id(), P_FE2CL_REP_PC_VENDOR_TABLE_UPDATE_SUCC);
+        let rows = replies[1]
+            .get::<sP_FE2CL_REP_PC_VENDOR_TABLE_UPDATE_SUCC>()
+            .unwrap()
+            .item;
+        let mut bought = 0;
+        for (index, row) in rows.iter().enumerate().filter(|(_, row)| row.item.iID > 0) {
+            let price = row.fBuyCost as u32;
+            let mut pack = row.item;
+            if pack.iType == ItemType::General as i16 && matches!(pack.iID, 3 | 4) {
+                // The battery request has no destination slot. Two packs add 200
+                // charges to the selected counter and leave the inventory intact.
+                assert_eq!(price, 100);
+                pack.iOpt = 2;
+                let player = state.get_player_mut(1).unwrap();
+                player.set_taros(2 * price + 37);
+                player.set_weapon_boosts(31);
+                player.set_nano_potions(47);
+                put(&mut state, ItemLocation::Inven, 40, Some(stack(3)));
+                let before = server_view(&state);
+                drain(&mut owner);
+                let req = Packet::new(
+                    P_CL2FE_REQ_PC_VENDOR_BATTERY_BUY,
+                    &sP_CL2FE_REQ_PC_VENDOR_BATTERY_BUY {
+                        iNPC_ID: id,
+                        iVendorID: vendor,
+                        iListID: 0,
+                        Item: pack,
+                    },
+                )
+                .unwrap();
+                vendor_battery_buy(req, &clients[&1], &mut state).unwrap();
+                let player = state.get_player(1).unwrap();
+                let (weapon, nano) = if pack.iID == 3 { (231, 47) } else { (31, 247) };
+                assert_eq!(player.get_weapon_boosts(), weapon);
+                assert_eq!(player.get_nano_potions(), nano);
+                assert_eq!(player.get_taros(), 37);
+                assert_eq!(server_view(&state), before);
+                let replies = drain(&mut owner);
+                assert_eq!(replies.len(), 1);
+                assert_eq!(replies[0].id(), P_FE2CL_REP_PC_VENDOR_BATTERY_BUY_SUCC);
+                let receipt = replies[0].get::<sP_FE2CL_REP_PC_VENDOR_BATTERY_BUY_SUCC>().unwrap();
+                assert_eq!({ receipt.iCandy }, 37);
+                assert_eq!({ receipt.iBatteryW }, weapon as i32);
+                assert_eq!({ receipt.iBatteryN }, nano as i32);
+                put(&mut state, ItemLocation::Inven, 40, None);
+                battery_purchases[(pack.iID - 3) as usize] = true;
+                bought += 1;
+                continue;
+            }
+            state.get_player_mut(1).unwrap().set_taros(price);
+            let req = Packet::new(
+                P_CL2FE_REQ_PC_VENDOR_ITEM_BUY,
+                &sP_CL2FE_REQ_PC_VENDOR_ITEM_BUY {
+                    iNPC_ID: id,
+                    iVendorID: vendor,
+                    iListID: index as i8,
+                    Item: row.item,
+                    iInvenSlotNum: 40,
+                },
+            )
+            .unwrap();
+            vendor_item_buy(
+                req,
+                &clients[&1],
+                &mut state,
+                crate::util::get_systime_from_sec(1_700_000_000),
+            )
+            .unwrap();
+            let item = get(&state, ItemLocation::Inven, 40).unwrap();
+            assert_eq!((item.ty as i16, item.id), (row.item.iType, row.item.iID));
+            assert_eq!(state.get_player(1).unwrap().get_taros(), 0);
+            if (3213..=3217).contains(&vendor) {
+                open(&mut state, 40, item.id);
+                let reward = open(&mut state, 40, item.id + 4);
+                assert!((reward.ty as i16) < 7);
+            } else if vendor == 3218 && item.ty == ItemType::Chest {
+                assert_eq!(price, 2_000);
+                let reward = open(&mut state, 40, 1193);
+                assert!((reward.ty as i16) < 7 || reward == Item::new(ItemType::General, 6));
+            }
+            put(&mut state, ItemLocation::Inven, 40, None);
+            bought += 1;
+        }
+        assert!(bought > 0);
+    }
+    assert_eq!(battery_purchases, [true, true]);
+}
+
+#[test]
+fn holosuit_vendors_allow_buyback_without_offering_unlisted_stock() {
+    use super::item::{
+        vendor_item_buy, vendor_item_restore_buy, vendor_item_sell, vendor_start, vendor_table_update,
+    };
+    use crate::entity::NPC;
+
+    let (mut state, clients, mut owner, _) = fixture();
+    let player = state.get_player_mut(1).unwrap();
+    player.set_taros(5000);
+    let pos = player.get_position();
+    let instance = player.instance_id;
+    let client = &clients[&1];
+    let table = |npc, vendor| {
+        Packet::new(
+            P_CL2FE_REQ_PC_VENDOR_TABLE_UPDATE,
+            &sP_CL2FE_REQ_PC_VENDOR_TABLE_UPDATE { iNPC_ID: npc, iVendorID: vendor },
+        )
+        .unwrap()
+    };
+    for vendor in 3277..=3281 {
+        let id = state.entity_map.gen_next_npc_id();
+        let npc = NPC::new(id, vendor, pos, 0, instance).unwrap();
+        state.entity_map.track(Box::new(npc), TickMode::Always);
+        drain(&mut owner);
+        let start = Packet::new(
+            P_CL2FE_REQ_PC_VENDOR_START,
+            &sP_CL2FE_REQ_PC_VENDOR_START { iNPC_ID: id, iVendorID: vendor },
+        )
+        .unwrap();
+        vendor_start(start, client, &mut state).unwrap();
+        vendor_table_update(table(id, vendor), client, &state).unwrap();
+        let replies = drain(&mut owner);
+        assert_eq!(replies[0].id(), P_FE2CL_REP_PC_VENDOR_START_SUCC);
+        assert_eq!(replies[1].id(), P_FE2CL_REP_PC_VENDOR_TABLE_UPDATE_SUCC);
+        let rows = replies[1].get::<sP_FE2CL_REP_PC_VENDOR_TABLE_UPDATE_SUCC>().unwrap().item;
+        assert_eq!(rows.len(), 50);
+        assert!(rows.iter().all(|row| row.item.iID == 0 && row.iVendorID == 0));
+        assert!(vendor_table_update(table(id, 651), client, &state).is_err());
+
+        let weapon = Some(Item::new(ItemType::Hand, 366));
+        let buy = Packet::new(
+            P_CL2FE_REQ_PC_VENDOR_ITEM_BUY,
+            &sP_CL2FE_REQ_PC_VENDOR_ITEM_BUY {
+                iNPC_ID: id, iVendorID: vendor, iListID: 0, Item: weapon.into_proto(), iInvenSlotNum: 3,
+            },
+        )
+        .unwrap();
+        assert!(vendor_item_buy(buy, client, &mut state, std::time::SystemTime::now()).is_err());
+        assert_eq!(get(&state, ItemLocation::Inven, 3), None);
+        assert_eq!(state.get_player(1).unwrap().get_taros(), 5000);
+
+        put(&mut state, ItemLocation::Inven, 3, weapon);
+        let sell = Packet::new(
+            P_CL2FE_REQ_PC_VENDOR_ITEM_SELL,
+            &sP_CL2FE_REQ_PC_VENDOR_ITEM_SELL { iInvenSlotNum: 3, iItemCnt: 1 },
+        )
+        .unwrap();
+        vendor_item_sell(sell, client, &mut state).unwrap();
+        assert_eq!(get(&state, ItemLocation::Inven, 3), None);
+        assert!(state.get_player(1).unwrap().get_taros() > 5000);
+        let restore = Packet::new(
+            P_CL2FE_REQ_PC_VENDOR_ITEM_RESTORE_BUY,
+            &sP_CL2FE_REQ_PC_VENDOR_ITEM_RESTORE_BUY {
+                iNPC_ID: id, iVendorID: vendor, iListID: 0, Item: weapon.into_proto(), iInvenSlotNum: 3,
+            },
+        )
+        .unwrap();
+        vendor_item_restore_buy(restore, client, &mut state).unwrap();
+        assert_eq!(get(&state, ItemLocation::Inven, 3), weapon);
+        assert_eq!(state.get_player(1).unwrap().get_taros(), 5000);
+        put(&mut state, ItemLocation::Inven, 3, None);
+    }
+    // A regular NPC with no catalog remains ineligible for the empty shop response.
+    let id = state.entity_map.gen_next_npc_id();
+    let npc = NPC::new(id, 640, pos, 0, instance).unwrap();
+    state.entity_map.track(Box::new(npc), TickMode::Always);
+    assert!(vendor_table_update(table(id, 640), client, &state).is_err());
+}
+
+#[test]
+fn vehicle_vendor_quotes_duration_and_charges_only_for_a_valid_rental() {
+    use super::item::vendor_item_buy;
+    use crate::{config::config_get, entity::NPC, tabledata::tdata_get, util};
+
+    let (mut state, clients, mut owner, _observer) = fixture();
+    let player = state.get_player_mut(1).unwrap();
+    player.set_level(6).unwrap();
+    let pos = player.get_position();
+    let instance = player.instance_id;
+    let npc_id = state.entity_map.gen_next_npc_id();
+    let npc = NPC::new(npc_id, 665, pos, 0, instance).unwrap(); // Plumber Karl
+    state.entity_map.track(Box::new(npc), TickMode::Always);
+    let player = state.get_player(1).unwrap();
+    let rows = tdata_get()
+        .get_vendor_data(665)
+        .unwrap()
+        .as_arr_for(Some(player))
+        .unwrap();
+    let (index, offer) = rows
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row.item.iID == 1)
+        .unwrap();
+    let seconds = (config_get().shard.vehicle_duration.get() * 60) as i32;
+    assert_eq!(
+        (offer.item.iType, offer.fBuyCost, offer.item.iTimeLimit),
+        (10, 2250.0, seconds)
+    );
+    let cards = tdata_get()
+        .get_vendor_data(2587)
+        .unwrap()
+        .as_arr_for(Some(player))
+        .unwrap();
+    assert!(cards.iter().all(|row| row.item.iTimeLimit == 0));
+
+    let request = |quantity| {
+        let mut item = offer.item;
+        item.iOpt = quantity;
+        item.iTimeLimit = 1; // The client cannot select an expiry.
+        Packet::new(
+            P_CL2FE_REQ_PC_VENDOR_ITEM_BUY,
+            &sP_CL2FE_REQ_PC_VENDOR_ITEM_BUY {
+                iNPC_ID: npc_id,
+                iVendorID: 665,
+                iListID: index as i8,
+                Item: item,
+                iInvenSlotNum: 40,
+            },
+        )
+        .unwrap()
+    };
+    let now = util::get_systime_from_sec(1_700_000_000);
+    drain(&mut owner);
+    for (wallet, quantity) in [(2249, 1), (5000, 2)] {
+        state.get_player_mut(1).unwrap().set_taros(wallet);
+        assert!(vendor_item_buy(request(quantity), &clients[&1], &mut state, now).is_err());
+        assert_eq!(
+            drain(&mut owner)[0].id(),
+            P_FE2CL_REP_PC_VENDOR_ITEM_BUY_FAIL
+        );
+        assert_eq!(state.get_player(1).unwrap().get_taros(), wallet);
+        assert_eq!(get(&state, ItemLocation::Inven, 40), None);
+    }
+
+    vendor_item_buy(request(1), &clients[&1], &mut state, now).unwrap();
+    let packets = drain(&mut owner);
+    assert_eq!(packets[0].id(), P_FE2CL_REP_PC_VENDOR_ITEM_BUY_SUCC);
+    let reply = packets[0]
+        .get::<sP_FE2CL_REP_PC_VENDOR_ITEM_BUY_SUCC>()
+        .unwrap();
+    let expiry = 1_700_000_000 + seconds;
+    assert_eq!(
+        (reply.iCandy, reply.iInvenSlotNum, reply.Item.iTimeLimit),
+        (2750, 40, expiry)
+    );
+    assert_eq!(state.get_player(1).unwrap().get_taros(), 2750);
+    let bought = get(&state, ItemLocation::Inven, 40).unwrap();
+    assert_eq!(
+        (bought.ty, bought.id, bought.quantity),
+        (ItemType::Vehicle, 1, 1)
+    );
+    assert_eq!(
+        bought.get_expiry_time(),
+        Some(util::get_systime_from_sec(expiry as u64))
+    );
+}
+
+#[test]
+fn bankers_open_their_own_vault_and_honor_stored_membership_cards() {
+    use crate::{entity::NPC, tabledata::tdata_get};
+
+    let (mut state, clients, mut owner, _observer) = fixture();
+    let player = state.get_player(1).unwrap();
+    let pos = player.get_position();
+    let instance = player.instance_id;
+    let vendor = tdata_get().get_vendor_data(2587).unwrap();
+    let request = |npc_id| {
+        Packet::new(
+            P_CL2FE_REQ_PC_BANK_OPEN,
+            &sP_CL2FE_REQ_PC_BANK_OPEN { iPC_ID: 1, iNPC_ID: npc_id },
+        )
+        .unwrap()
+    };
+    let client_map = ClientMap::new(1, &clients);
+    for (ty, bank, card) in [
+        (2586, 1, 5), (2507, 2, 29), (3124, 3, 30), (3129, 4, 32),
+        (1906, 0, 0), (2477, 0, 0), (2554, 0, 0), (2573, 0, 0), (686, 0, 0),
+    ] {
+        let id = state.entity_map.gen_next_npc_id();
+        let npc = NPC::new(id, ty, pos, 0, instance).unwrap();
+        state.entity_map.track(Box::new(npc), TickMode::Always);
+        if card != 0 {
+            assert!(vendor.has_item(card, ItemType::General));
+            bank_open(request(id), &client_map, &mut state).unwrap();
+            let denied = drain(&mut owner);
+            assert_eq!(denied.len(), 1);
+            assert_eq!(denied[0].id(), P_FE2CL_REP_PC_BANK_OPEN_FAIL);
+            let failure = denied[0].get::<sP_FE2CL_REP_PC_BANK_OPEN_FAIL>().unwrap();
+            assert_eq!({ failure.iErrorCode }, 2);
+            state.get_player_mut(1).unwrap()
+                .set_bank_slot(bank, 199, Some(Item::new(ItemType::General, card))).unwrap();
+        }
+        bank_open(request(id), &client_map, &mut state).unwrap();
+        let opened = drain(&mut owner);
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].id(), P_FE2CL_REP_PC_BANK_OPEN_SUCC);
+        let reply = opened[0].get::<sP_FE2CL_REP_PC_BANK_OPEN_SUCC>().unwrap();
+        assert_eq!({ reply.iExtraBank }, bank as i32);
+        assert_eq!({ reply.aBank[199].iID }, card);
+    }
+
+    // The accountant sells memberships but is not an ordinary banker.
+    for ty in [2587, 641, 642] {
+        let id = state.entity_map.gen_next_npc_id();
+        let npc = NPC::new(id, ty, pos, 0, instance).unwrap();
+        state.entity_map.track(Box::new(npc), TickMode::Always);
+        assert!(bank_open(request(id), &client_map, &mut state).is_err());
+        assert_eq!(drain(&mut owner)[0].id(), P_FE2CL_REP_PC_BANK_OPEN_FAIL);
+    }
 }
 
 #[test]

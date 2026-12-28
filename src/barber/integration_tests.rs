@@ -119,6 +119,91 @@ fn gendered_shirt() -> Item {
 }
 
 #[test]
+fn creation_style_validates_the_face_set_and_eye_palette_for_each_gender() {
+    let mut request = sP_CL2LS_REQ_CHAR_CREATE {
+        PCStyle: Player::default().get_style(),
+        ..Default::default()
+    };
+    for gender in [0, 3] {
+        request.PCStyle.iGender = gender;
+        request.PCStyle.iFaceStyle = 12;
+        request.PCStyle.iHairStyle = 25;
+        assert!(PlayerStyle::try_from(request.PCStyle).is_err());
+    }
+    for (gender, hair) in [(1, 1), (2, 25)] {
+        request.PCStyle.iGender = gender;
+        request.PCStyle.iHairStyle = hair;
+        for face in 0..=15 {
+            request.PCStyle.iFaceStyle = face;
+            // Creation indices are local to the gender, whereas PCStyle holds the global face ID.
+            request.sOn_Item_Index.iFaceStyle = match face {
+                1..=5 => i16::from(face) + 1,
+                6..=10 => i16::from(face) - 4,
+                11 | 12 => 7,
+                13 | 14 => 8,
+                _ => 0,
+            };
+            let allowed = match gender {
+                1 => matches!(face, 1..=5 | 11 | 13),
+                _ => matches!(face, 6..=10 | 12 | 14),
+            };
+            for eye in 0..=11 {
+                request.PCStyle.iEyeColor = eye;
+                let packet = Packet::new(P_CL2LS_REQ_CHAR_CREATE, &request).unwrap();
+                let decoded = packet.get::<sP_CL2LS_REQ_CHAR_CREATE>().unwrap();
+                let result = PlayerStyle::try_from(decoded.PCStyle);
+                assert_eq!(
+                    result.ok().map(|s| (s.face_style, s.eye_color)),
+                    (allowed && (1..=10).contains(&eye)).then_some((face, eye)),
+                    "gender {gender}, face {face}, eye {eye}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn barber_accepts_retrobution_faces_only_for_their_gender() {
+    for (gender, hair, face, wrong_face) in [
+        (1, 1, 11, 12),
+        (1, 1, 13, 14),
+        (2, 25, 12, 11),
+        (2, 25, 14, 13),
+    ] {
+        let (mut state, clients, mut owner, mut observer) = fixture();
+        let prices = quote(&mut state, &clients, &mut owner);
+        let mut style = state.get_player(1).unwrap().get_style();
+        style.iGender = gender;
+        style.iHairStyle = hair;
+        style.iFaceStyle = wrong_face;
+        style.iEyeColor = 10;
+        assert!(submit(&mut state, &clients, style).is_err());
+        assert_eq!(drain(&mut owner)[0].get::<BarberReply>().unwrap().error, 2);
+        assert_eq!(state.get_player(1).unwrap().get_taros(), 1_000);
+        assert!(drain(&mut observer).is_empty());
+
+        style.iFaceStyle = face;
+        let draft = PlayerStyle::try_from(style).unwrap();
+        let fee = cost(PlayerStyle::default(), draft, prices).unwrap();
+        submit(&mut state, &clients, style).unwrap();
+        assert_eq!(drain(&mut owner)[0].get::<BarberReply>().unwrap().error, 0);
+        let player = state.get_player(1).unwrap();
+        assert_eq!(player.get_taros(), 1_000 - fee);
+        assert_eq!(player.style.unwrap().face_style, face);
+        let seen = drain(&mut observer);
+        let broadcast = seen
+            .iter()
+            .find(|p| p.id() == P_FE2CL_PC_CHANGE_STYLE)
+            .unwrap();
+        let updated = broadcast.get::<BarberStyleBroadcast>().unwrap().style;
+        assert_eq!(
+            (updated.iGender, updated.iFaceStyle, updated.iEyeColor),
+            (gender, face, 10)
+        );
+    }
+}
+
+#[test]
 fn quote_confirm_replay_and_observer_are_consistent() {
     let (mut state, clients, mut owner, mut observer) = fixture();
     let prices = quote(&mut state, &clients, &mut owner);

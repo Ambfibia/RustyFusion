@@ -966,7 +966,7 @@ impl DbImpl for SqliteDatabase {
         acc_id: BigInt,
         banned_until: SystemTime,
         ban_reason: &str,
-    ) -> FFResult<()> {
+    ) -> FFResult<bool> {
         let conn = self.pool.get().await?;
         let banned_since = util::get_timestamp_sec(SystemTime::now()) as Int;
         let banned_until = util::get_timestamp_sec(banned_until) as Int;
@@ -980,27 +980,15 @@ impl DbImpl for SqliteDatabase {
                 )
             })
             .await??;
-        if updated == 0 {
-            log(
-                Severity::Warning,
-                &format!("Failed to ban account with ID {}", acc_id),
-            );
-        }
-        Ok(())
+        Ok(updated != 0)
     }
 
-    async fn unban_account(&self, acc_id: BigInt) -> FFResult<()> {
+    async fn unban_account(&self, acc_id: BigInt) -> FFResult<bool> {
         let conn = self.pool.get().await?;
         let updated = conn
             .interact(move |conn| Self::exec(conn, "unban_account", &[&acc_id]))
             .await??;
-        if updated == 0 {
-            log(
-                Severity::Warning,
-                &format!("Failed to unban account with ID {}", acc_id),
-            );
-        }
-        Ok(())
+        Ok(updated != 0)
     }
 
     async fn update_selected_player(&self, acc_id: BigInt, slot_num: Int) -> FFResult<()> {
@@ -1051,6 +1039,17 @@ impl DbImpl for SqliteDatabase {
                 }
             }
             Ok(players)
+        })
+        .await?
+    }
+
+    async fn has_other_past_player(&self, acc_id: BigInt, pc_uid: BigInt) -> FFResult<bool> {
+        let conn = self.pool.get().await?;
+        conn.interact(move |conn| -> FFResult<bool> {
+            let rows = Self::query(conn, "load_players", &[&acc_id])?;
+            Ok(rows.iter().any(|row| {
+                row.get::<BigInt>("PlayerId") != pc_uid && row.get::<Int>("PayZoneFlag") != 0
+            }))
         })
         .await?
     }

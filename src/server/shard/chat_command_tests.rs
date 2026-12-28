@@ -1,5 +1,4 @@
-//! /level and /whois driven through the FreeChat packet that FFOneClient
-//! sends for server slash commands.
+//! Server commands exercised through the same FreeChat packets as the game.
 
 use std::collections::{HashMap, HashSet};
 
@@ -136,6 +135,10 @@ fn fixture(perms: i16, level: i16) -> Fixture {
 
 impl Fixture {
     fn chat(&mut self, text: &str) {
+        futures::executor::block_on(self.chat_async(text));
+    }
+
+    async fn chat_async(&mut self, text: &str) {
         let pkt = Packet::new(
             P_CL2FE_REQ_SEND_FREECHAT_MESSAGE,
             &sP_CL2FE_REQ_SEND_FREECHAT_MESSAGE {
@@ -145,7 +148,7 @@ impl Fixture {
         )
         .unwrap();
         let clients = ClientMap::new(1, &self.clients);
-        futures::executor::block_on(send_freechat_message(pkt, &clients, &mut self.state)).unwrap();
+        send_freechat_message(pkt, &clients, &mut self.state).await.unwrap();
     }
 
     fn level(&self) -> i16 {
@@ -180,6 +183,335 @@ fn level_broadcasts(packets: &[Packet]) -> Vec<(i32, i16)> {
             (r.iPC_ID, r.iPC_Level)
         })
         .collect()
+}
+
+#[test]
+fn ordinary_commands_report_privately_and_refresh_nearby_players() {
+    let mut f = fixture(99, 5);
+    f.clients[&1].meta.write().ping_ms = Some(42.into());
+    for (command, expected) in [
+        ("/about", "Protocol version:"),
+        ("!PiNg", "Your ping is 42 ms"),
+        ("/perms .", "has permissions level 99"),
+        ("/perms 2 50", "Can only grant weaker permissions"),
+    ] {
+        f.chat(command);
+        assert!(
+            system_messages(&drain(&mut f.rx))[0].contains(expected),
+            "{command}"
+        );
+        assert!(drain(&mut f.observer_rx).is_empty());
+    }
+    assert_eq!(f.state.get_player(2).unwrap().perms, 99);
+    for (command, enabled) in [("/registerall", true), ("/unregisterall", false)] {
+        f.chat(command);
+        let out = drain(&mut f.rx);
+        let packet = out
+            .iter()
+            .find(|p| p.id() == P_FE2CL_REP_PC_REGIST_TRANSPORTATION_LOCATION_SUCC)
+            .unwrap();
+        let result = packet
+            .get::<sP_FE2CL_REP_PC_REGIST_TRANSPORTATION_LOCATION_SUCC>()
+            .unwrap();
+        let player = f.state.get_player(1).unwrap();
+        assert_eq!(player.is_scamper_location_unlocked(13).unwrap(), enabled);
+        assert_eq!(player.is_skyway_location_unlocked(34).unwrap(), enabled);
+        assert_eq!(
+            { result.iWarpLocationFlag },
+            player.flags.scamper_flags.get_chunk(0).unwrap()
+        );
+        assert_eq!(
+            { result.aWyvernLocationFlag },
+            player.flags.skyway_flags.to_array().unwrap()
+        );
+        assert!(drain(&mut f.observer_rx).is_empty());
+    }
+    f.chat("/refresh");
+    for out in [drain(&mut f.rx), drain(&mut f.observer_rx)] {
+        let ids: Vec<_> = out.iter().map(|p| p.id()).collect();
+        assert_eq!(ids, [P_FE2CL_PC_EXIT, P_FE2CL_PC_NEW]);
+    }
+}
+
+#[test]
+fn gm_commands_reject_insufficient_permissions_and_bad_arguments() {
+    let mut f = fixture(31, 5);
+    for cmd in [
+        "/ban_a 2 1h",
+        "/ban_i 2 1h",
+        "/unban 2",
+        "/followme",
+        "/unfollowme",
+        "/changeai none",
+        "/queryai 2",
+        "/reload",
+    ] {
+        f.chat(cmd);
+        assert!(
+            system_messages(&drain(&mut f.rx))[0].contains("permission"),
+            "{cmd}"
+        );
+    }
+    f.state.get_player_mut(1).unwrap().perms = 30;
+    for (command, expected) in [
+        ("/ban_i . 1h", "You cannot ban yourself"),
+        ("/ban_i 900 1h", "Player 900 not found"),
+        ("/ban_a x 1d", "Invalid account ID"),
+        ("/ban_a 2 1h30", "Invalid duration"),
+        ("/ban_a 2 1dhs", "Invalid duration"),
+        ("/ban_a 2 0m", "Duration must be non-zero"),
+        ("/ban_a 2 99999999999999999d", "Invalid duration"),
+        ("/ban_a 2 999999d", "Duration too long"),
+        ("/unban x", "Invalid account ID"),
+        ("/queryai", "No NPCs nearby"),
+        ("/queryai x", "Invalid NPC ID"),
+        ("/queryai 900", "NPC 900 not found"),
+        ("/user x", "Usage: /user [on|off]"),
+    ] {
+        f.chat(command);
+        assert_eq!(system_messages(&drain(&mut f.rx)), [expected], "{command}");
+    }
+    assert!(drain(&mut f.observer_rx).is_empty());
+}
+
+#[test]
+fn follow_commands_respect_existing_ai_and_target() {
+    let mut f = fixture(30, 5);
+    let mut npc = NPC::new(900, 870, PLAYER_POS, 0, InstanceID::default()).unwrap();
+    npc.ai = Some("mob".into());
+    place(&mut f.state, Box::new(npc));
+    f.chat("/followme");
+    f.chat("/unfollowme");
+    let npc = f.state.get_npc(900).unwrap();
+    assert_eq!(npc.ai.as_deref(), Some("mob"));
+    assert_eq!(npc.loose_follow, None);
+    f.chat("/changeai none when_loaded");
+    f.chat("/followme");
+    let npc = f.state.get_npc(900).unwrap();
+    assert_eq!(npc.loose_follow, Some(EntityID::Player(1)));
+    assert_eq!(npc.ai.as_deref(), Some("follow"));
+    drain(&mut f.rx);
+    for query in ["/queryai", "/queryai 900"] {
+        f.chat(query);
+        assert!(system_messages(&drain(&mut f.rx))[0].ends_with("AI script: follow"));
+    }
+    f.chat("/unfollowme");
+    let npc = f.state.get_npc(900).unwrap();
+    assert_eq!(npc.ai, None);
+    assert_eq!(npc.loose_follow, None);
+    assert!(drain(&mut f.observer_rx).is_empty());
+}
+
+#[test]
+fn speed_and_jump_confirm_local_values_only_with_developer_access() {
+    let mut f = fixture(50, 1);
+    let clients = ClientMap::new(1, &f.clients);
+    for (kind, value) in [(6, 900), (7, 750)] {
+        let packet = || Packet::new(
+            P_CL2FE_GM_REQ_PC_SET_VALUE,
+            &sP_CL2FE_GM_REQ_PC_SET_VALUE {
+                iPC_ID: 1,
+                iSetValueType: kind,
+                iSetValue: value,
+            },
+        ).unwrap();
+        f.state.get_player_mut(1).unwrap().perms = 51;
+        assert!(super::gm::gm_pc_set_value(packet(), &clients, &mut f.state).is_err());
+        assert!(drain(&mut f.rx).is_empty());
+        f.state.get_player_mut(1).unwrap().perms = 50;
+        super::gm::gm_pc_set_value(packet(), &clients, &mut f.state).unwrap();
+        let out = drain(&mut f.rx);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id(), P_FE2CL_GM_REP_PC_SET_VALUE);
+        let ack = out[0].get::<sP_FE2CL_GM_REP_PC_SET_VALUE>().unwrap();
+        assert_eq!((ack.iPC_ID, ack.iSetValueType, ack.iSetValue), (1, kind, value));
+        assert!(drain(&mut f.observer_rx).is_empty());
+    }
+}
+
+// The server owns one database, one script VM and one set of tables per process.
+// Run their mutating commands away from other tests, with a single test-only code.
+#[tokio::test]
+async fn persistent_commands_use_isolated_accounts_and_rewards() {
+    use crate::{
+        database::{db_get, init_isolated_test_db},
+        scripting::{scripting_get, scripting_init},
+    };
+    use std::{fs, path::PathBuf, process::Command, time::SystemTime};
+    const CHILD: &str = "RUSTYFUSION_CHAT_TEST_ID";
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let work = base.join("target/chat-commands");
+    let Ok(id) = std::env::var(CHILD) else {
+        let id = uuid::Uuid::new_v4().to_string();
+        let root = work.join(&id);
+        fs::create_dir_all(&root).unwrap();
+        for name in [
+            "xdt.json",
+            "worldnames.json",
+            "paths.json",
+            "NPCs.json",
+            "mobs.json",
+            "gruntwork.json",
+            "eggs.json",
+        ] {
+            fs::copy(base.join("tabledata").join(name), root.join(name)).unwrap();
+        }
+        let mut drops: serde_json::Value =
+            serde_json::from_slice(&fs::read(base.join("tabledata/drops.json")).unwrap()).unwrap();
+        drops["CodeItems"] = serde_json::json!([{"Code":"CHATTEST","ItemReferenceIDs":[0]}]);
+        fs::write(root.join("drops.json"), serde_json::to_vec(&drops).unwrap()).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, &id)
+            .output()
+            .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && output.contains("1 passed"),
+            "{output}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    };
+    let root = work.join(uuid::Uuid::parse_str(&id).unwrap().to_string());
+    crate::config::use_isolated_test_tables(&root);
+    let mut f = fixture(30, 5);
+    scripting_init().unwrap();
+    f.chat("/reload");
+    assert_eq!(system_messages(&drain(&mut f.rx)), ["Scripts reloaded"]);
+    assert!(scripting_get().lock().get_script_count() > 0);
+    place(
+        &mut f.state,
+        Box::new(NPC::new(900, 870, PLAYER_POS, 0, InstanceID::default()).unwrap()),
+    );
+    f.chat("/changeai mob always");
+    f.chat("/changeai none bad_tick");
+    f.chat("/changeai missing_script");
+    assert_eq!(f.state.get_npc(900).unwrap().ai.as_deref(), Some("mob"));
+    assert_eq!(
+        system_messages(&drain(&mut f.rx))[2],
+        "Unknown AI script: missing_script"
+    );
+
+    init_isolated_test_db(root.join("accounts.db").to_str().unwrap()).await;
+    let db = db_get();
+    let target = db.create_account("target", "unused").await.unwrap();
+    let gm = db.create_account("moderator", "unused").await.unwrap();
+    // Deliberately swap the runtime IDs relative to the account IDs.
+    assert_eq!(target.id, 1);
+    for (pc_id, account_id) in [(1, gm.id), (2, target.id)] {
+        let player = f.state.get_player_mut(pc_id).unwrap();
+        player.get_client().unwrap().set_client_type(ClientType::GameClient {
+            account_id,
+            serial_key: 1,
+            pc_id: Some(pc_id),
+        });
+        player.first_name = format!("Fixture{pc_id}");
+        db.init_player(account_id, player).await.unwrap();
+    }
+
+    f.chat_async("/redeem ChAtTest").await;
+    let out = drain(&mut f.rx);
+    assert_eq!(system_messages(&out), ["You have redeemed code items"]);
+    assert!(out
+        .iter()
+        .any(|packet| packet.id() == P_FE2CL_REP_PC_GIVE_ITEM_SUCC));
+    f.chat_async("/redeem chattest").await;
+    assert!(system_messages(&drain(&mut f.rx))[0].contains("already redeemed"));
+    f.chat_async("/perms 2 80 save").await;
+    assert_eq!(f.state.get_player(2).unwrap().perms, 80);
+    assert_eq!(
+        db.find_account_from_player(2)
+            .await
+            .unwrap()
+            .unwrap()
+            .account_level,
+        80
+    );
+    drain(&mut f.rx);
+    for (command, expected) in [
+        ("/ban_a 2 1d", "You cannot ban yourself"),
+        ("/ban_a 999 1d", "Account 999 not found"),
+        ("/unban 999", "Account 999 not found"),
+        ("/ban_a 1 1h5m repeated spam", "Account 1 banned for"),
+        ("/unban 1", "Account 1 unbanned"),
+    ] {
+        f.chat_async(command).await;
+        assert!(
+            system_messages(&drain(&mut f.rx))[0].starts_with(expected),
+            "{command}"
+        );
+        let saved = db.find_account_from_player(2).await.unwrap().unwrap();
+        assert_eq!(
+            saved.banned_until > SystemTime::now(),
+            command.starts_with("/ban_a 1 ")
+        );
+    }
+
+    check_kick_commands(target.id).await;
+    f.state.get_player_mut(2).unwrap().set_level(15).unwrap();
+    f.chat_async("!BAN_I 2 1d3h5m42s repeated spam").await;
+    let saved = db.find_account_from_player(2).await.unwrap().unwrap();
+    assert_eq!(saved.ban_reason, "repeated spam");
+    assert!(saved.banned_until > SystemTime::now());
+    assert!(f.state.get_player(2).is_err());
+    assert!(drain(&mut f.observer_rx)
+        .iter()
+        .any(|p| p.id() == P_FE2CL_REP_PC_EXIT_SUCC));
+    wait_for_final_save(target.id, 15).await;
+}
+
+async fn check_kick_commands(account: i64) {
+    use crate::{entity::PlayerSearchQuery, enums::TargetSearchBy::*};
+    for mode in [PlayerID, PlayerUID, PlayerName] {
+        let mut f = fixture(40, 1);
+        let level = 10 + mode as i16;
+        let player = f.state.get_player_mut(2).unwrap();
+        player.first_name = "Fixture2".into();
+        player.last_name = "Player".into();
+        player.set_level(level).unwrap();
+        f.state.player_uid_to_id.insert(2, 2);
+        let clients = ClientMap::new(1, &f.clients);
+        let packet = Packet::new(
+            P_CL2FE_GM_REQ_KICK_PLAYER,
+            &sP_CL2FE_GM_REQ_KICK_PLAYER {
+                iPC_ID: 1,
+                eTargetSearchBy: mode as i32,
+                iTargetPC_ID: 2,
+                iTargetPC_UID: 2,
+                szTargetPC_FirstName: util::encode_utf16("Fixture2").unwrap(),
+                szTargetPC_LastName: util::encode_utf16("Player").unwrap(),
+            },
+        ).unwrap();
+        super::gm::gm_kick_player(packet, &clients, &mut f.state).unwrap();
+        assert!(drain(&mut f.observer_rx).iter().any(|p| p.id() == P_FE2CL_REP_PC_EXIT_SUCC));
+        assert!(drain(&mut f.rx).iter().any(|p| p.id() == P_FE2CL_PC_EXIT));
+        assert!(!f.state.player_uid_to_id.contains_key(&2));
+        for query in [
+            PlayerSearchQuery::ByID(2),
+            PlayerSearchQuery::ByUID(2),
+            PlayerSearchQuery::ByName("Fixture2".into(), "Player".into()),
+        ] {
+            assert!(query.execute(&f.state).is_none());
+        }
+        wait_for_final_save(account, level).await;
+    }
+}
+
+async fn wait_for_final_save(account: i64, level: i16) {
+    let db = crate::database::db_get();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while db.load_player(account, 2).await.unwrap().unwrap().get_level() != level {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[test]

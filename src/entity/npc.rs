@@ -1,6 +1,7 @@
 use std::{
     collections::HashSet,
     fmt::{Display, Formatter},
+    time::{Duration, Instant},
 };
 
 use uuid::Uuid;
@@ -64,6 +65,8 @@ pub struct NPC {
     /// Corruption attack being wound up, if any (OpenFusion `skillStyle >= 0`).
     pub corruption: Option<PendingCorruption>,
     pub eruption: Option<(i16, Position, i32)>,
+    // 0104 has no condition bit for Armor Break. All attackers share the NPC's timer.
+    armor_broken_until: Option<Instant>,
     buffs: BuffContainer,
 }
 
@@ -126,12 +129,23 @@ impl NPC {
             ai: None,
             corruption: None,
             eruption: None,
+            armor_broken_until: None,
             buffs: BuffContainer::default(),
         })
     }
 
     pub fn clear_buffs(&mut self) {
         self.buffs.clear();
+        self.armor_broken_until = None;
+    }
+
+    pub(crate) fn break_armor(&mut self, now: Instant) {
+        const ARMOR_BREAK_DURATION: Duration = Duration::from_secs(5);
+        self.armor_broken_until = Some(now + ARMOR_BREAK_DURATION);
+    }
+
+    pub(crate) fn armor_broken(&self, now: Instant) -> bool {
+        self.armor_broken_until.is_some_and(|until| now < until)
     }
 
     pub fn acquire_target(&mut self, target: EntityID) {
@@ -206,6 +220,13 @@ impl NPC {
         }
     }
 
+    pub(crate) fn send_settings(&self, client: &FFClient, hidden: bool) {
+        let flags = i32::from(hidden) | (i32::from(self.map_icon) << 1) | (i32::from(!self.interactable) << 2);
+        client.send_packet(P_FE2CL_NPC_EDITOR_SETTINGS, &crate::net::packet::NpcEditorSettings {
+            id: self.id, flags, scale: self.scale,
+        });
+    }
+
     pub fn tick_movement_along_path(npc_id: i32, path: &mut Path, state: &mut ShardServerState) {
         let npc = state.get_npc(npc_id).unwrap();
         let stats = tdata_get().get_npc_stats(npc.ty).unwrap();
@@ -240,7 +261,16 @@ impl NPC {
 
             // broadcast movement
             let npc = state.get_npc(npc_id).unwrap(); // re-borrow
-            let move_style = if !authored_walk && speed > stats.walk_speed {
+            // Some stationary mission givers have both movement speeds set
+            // to zero. A short catch-up step still needs the walking clip.
+            let walk_speed = if stats.walk_speed == 0
+                && npc.mission_escort.as_ref().is_some_and(|escort| escort.follows)
+            {
+                300
+            } else {
+                stats.walk_speed
+            };
+            let move_style = if !authored_walk && speed > walk_speed {
                 MoveStyle::Run
             } else {
                 MoveStyle::Walk
@@ -399,8 +429,7 @@ impl Entity for NPC {
             NPCAppearanceData: self.get_appearance_data(),
         };
         client.send_packet(P_FE2CL_NPC_ENTER, &pkt);
-        let flags = i32::from(self.hidden) | (i32::from(self.map_icon)<<1) | (i32::from(!self.interactable)<<2);
-        client.send_packet(P_FE2CL_NPC_EDITOR_SETTINGS, &crate::net::packet::NpcEditorSettings {id:self.id,flags,scale:self.scale});
+        self.send_settings(client, self.hidden);
     }
 
     fn visible_to(&self, observer: &dyn Entity) -> bool {
@@ -412,7 +441,7 @@ impl Entity for NPC {
         self.send_enter(client);
         if let Some(player)=observer.as_any().downcast_ref::<super::Player>(){
             let hidden=!self.ordinary_visible(player);
-            if hidden!=self.hidden{let flags=i32::from(hidden)|(i32::from(self.map_icon)<<1)|(i32::from(!self.interactable)<<2);client.send_packet(P_FE2CL_NPC_EDITOR_SETTINGS,&crate::net::packet::NpcEditorSettings{id:self.id,flags,scale:self.scale});}
+            if hidden != self.hidden { self.send_settings(client, hidden); }
         }
     }
 
@@ -588,7 +617,7 @@ impl Combatant for NPC {
         self.hp = self.get_max_hp();
         // retreat and respawn drop every debuff and any windup
         // (OpenFusion clearDebuff)
-        self.buffs.clear();
+        self.clear_buffs();
         self.corruption = None;
         self.eruption = None;
         if let Some(path) = &self.authored_path {

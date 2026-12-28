@@ -24,6 +24,10 @@ use crate::{
     util, Position,
 };
 
+#[cfg(test)]
+#[path = "movement_tests.rs"]
+mod movement_tests;
+
 pub async fn pc_enter(
     pkt: Packet,
     clients: &ClientMap<'_>,
@@ -386,19 +390,7 @@ pub fn pc_move(
         iSvrTime: util::get_timestamp_ms(time),
     };
 
-    state
-        .entity_map
-        .for_each_around(EntityID::Player(pc_id), |client| {
-            client.send_packet(P_FE2CL_PC_MOVE, &resp);
-        });
-
-    let player = state.get_player_mut(pc_id)?;
-    let entity_id = player.get_id();
-    player.set_position(pos);
-    player.set_rotation(angle);
-    let chunk = player.get_chunk_coords();
-    state.entity_map.update(entity_id, Some(chunk), true);
-    Ok(())
+    relay_player_movement(state, pc_id, pos, Some(angle), P_FE2CL_PC_MOVE, &resp)
 }
 
 pub fn pc_jump(
@@ -435,20 +427,7 @@ pub fn pc_jump(
         iSvrTime: util::get_timestamp_ms(time),
     };
 
-    state
-        .entity_map
-        .for_each_around(EntityID::Player(pc_id), |client| {
-            client.send_packet(P_FE2CL_PC_JUMP, &resp);
-        });
-
-    let player = state.get_player_mut(pc_id)?;
-    let entity_id = player.get_id();
-    player.set_position(pos);
-    player.set_rotation(angle);
-    let chunk = player.get_chunk_coords();
-    state.entity_map.update(entity_id, Some(chunk), true);
-
-    Ok(())
+    relay_player_movement(state, pc_id, pos, Some(angle), P_FE2CL_PC_JUMP, &resp)
 }
 
 pub fn pc_stop(
@@ -477,19 +456,7 @@ pub fn pc_stop(
         iSvrTime: util::get_timestamp_ms(time),
     };
 
-    state
-        .entity_map
-        .for_each_around(EntityID::Player(pc_id), |client| {
-            client.send_packet(P_FE2CL_PC_STOP, &resp);
-        });
-
-    let player = state.get_player_mut(pc_id)?;
-    let entity_id = player.get_id();
-    player.set_position(pos);
-    let chunk = player.get_chunk_coords();
-    state.entity_map.update(entity_id, Some(chunk), true);
-
-    Ok(())
+    relay_player_movement(state, pc_id, pos, None, P_FE2CL_PC_STOP, &resp)
 }
 
 pub fn pc_movetransportation(
@@ -531,22 +498,7 @@ pub fn pc_movetransportation(
         iSvrTime: util::get_timestamp_ms(time),
     };
 
-    state
-        .entity_map
-        .for_each_around(EntityID::Player(pc_id), |client| {
-            client.send_packet(P_FE2CL_PC_MOVETRANSPORTATION, &resp);
-        });
-
-    let player = state.get_player_mut(pc_id)?;
-
-    // TODO anticheat
-
-    let entity_id = player.get_id();
-    player.set_position(pos);
-    player.set_rotation(angle);
-    let chunk = player.get_chunk_coords();
-    state.entity_map.update(entity_id, Some(chunk), true);
-    Ok(())
+    relay_player_movement(state, pc_id, pos, Some(angle), P_FE2CL_PC_MOVETRANSPORTATION, &resp)
 }
 
 pub fn pc_transport_warp(
@@ -746,6 +698,7 @@ pub fn pc_regen(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) 
                     format!("{} tried to revive while not dead", player),
                 ));
             }
+            player.do_revive();
             player.set_position(get_respawn_point(
                 player.get_position(),
                 player.instance_id.map_num,
@@ -755,6 +708,13 @@ pub fn pc_regen(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) 
         PCRegenType::HereByPhoenix => { player.do_phoenix_revive(false)?; None }
         PCRegenType::HereByPhoenixGroup => { player.do_phoenix_revive(true)?; None }
         PCRegenType::Unstick => {
+            // Warp Away shares the regen packet, but only relocates a living player.
+            if player.is_dead() {
+                return Err(FFError::build(
+                    Severity::Warning,
+                    format!("{} tried to warp away while dead", player),
+                ));
+            }
             // check warp away timer
             if let Some(last_warp_away) = player.last_warp_away_time {
                 let time_now = SystemTime::now();
@@ -782,8 +742,6 @@ pub fn pc_regen(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) 
             ));
         }
     };
-    if !matches!(revive_type, PCRegenType::HereByPhoenix | PCRegenType::HereByPhoenixGroup) { player.do_revive(); }
-
     let (regen_data, regen_data_bcast) = player.get_regen_data();
 
     let resp = sP_FE2CL_REP_PC_REGEN_SUCC {
@@ -993,13 +951,7 @@ pub fn pc_jumppad(
     };
     let angle = pkt.iAngle;
 
-    state
-        .entity_map
-        .for_each_around(EntityID::Player(pc_id), |client| {
-            client.send_packet(P_FE2CL_PC_JUMPPAD, &resp);
-        });
-
-    update_player_pos(pc_id, pos, Some(angle), state)
+    relay_player_movement(state, pc_id, pos, Some(angle), P_FE2CL_PC_JUMPPAD, &resp)
 }
 
 pub fn pc_launcher(
@@ -1032,13 +984,7 @@ pub fn pc_launcher(
     };
     let angle = pkt.iAngle;
 
-    state
-        .entity_map
-        .for_each_around(EntityID::Player(pc_id), |client| {
-            client.send_packet(P_FE2CL_PC_LAUNCHER, &resp);
-        });
-
-    update_player_pos(pc_id, pos, Some(angle), state)
+    relay_player_movement(state, pc_id, pos, Some(angle), P_FE2CL_PC_LAUNCHER, &resp)
 }
 
 pub fn pc_zipline(
@@ -1080,13 +1026,7 @@ pub fn pc_zipline(
     };
     let angle = pkt.iAngle;
 
-    state
-        .entity_map
-        .for_each_around(EntityID::Player(pc_id), |client| {
-            client.send_packet(P_FE2CL_PC_ZIPLINE, &resp);
-        });
-
-    update_player_pos(pc_id, pos, Some(angle), state)
+    relay_player_movement(state, pc_id, pos, Some(angle), P_FE2CL_PC_ZIPLINE, &resp)
 }
 
 pub fn pc_moveplatform(
@@ -1125,13 +1065,7 @@ pub fn pc_moveplatform(
     };
     let angle = pkt.iAngle;
 
-    state
-        .entity_map
-        .for_each_around(EntityID::Player(pc_id), |client| {
-            client.send_packet(P_FE2CL_PC_MOVEPLATFORM, &resp);
-        });
-
-    update_player_pos(pc_id, pos, Some(angle), state)
+    relay_player_movement(state, pc_id, pos, Some(angle), P_FE2CL_PC_MOVEPLATFORM, &resp)
 }
 
 pub fn pc_slope(
@@ -1166,13 +1100,7 @@ pub fn pc_slope(
     };
     let angle = pkt.iAngle;
 
-    state
-        .entity_map
-        .for_each_around(EntityID::Player(pc_id), |client| {
-            client.send_packet(P_FE2CL_PC_SLOPE, &resp);
-        });
-
-    update_player_pos(pc_id, pos, Some(angle), state)
+    relay_player_movement(state, pc_id, pos, Some(angle), P_FE2CL_PC_SLOPE, &resp)
 }
 
 /// Relays an Infected Zone switch (the "IM" puzzle switches) to everyone in
@@ -1214,21 +1142,38 @@ pub fn pc_change_switch_status(
     Ok(())
 }
 
-/// Keeps the authoritative position (and hence chunking) in step with a
-/// client-driven movement packet.
-fn update_player_pos(
+/// Update interest first. Newly visible peers need PC_NEW before the first
+/// motion (especially JUMP), and departed peers must only see PC_EXIT.
+fn relay_player_movement<T: FFPacket>(
+    state: &mut ShardServerState,
     pc_id: i32,
     pos: Position,
     angle: Option<i32>,
-    state: &mut ShardServerState,
+    packet_id: PacketID,
+    movement: &T,
 ) -> FFResult<()> {
+    // A portal detaches the player until LOADING_COMPLETE. A late movement
+    // packet from the source area cannot restore that discarded interest set.
+    let entity_id = EntityID::Player(pc_id);
+    if state.entity_map.get_entity_chunk(entity_id).is_none() {
+        return Ok(());
+    }
+    let packet = Packet::new(packet_id, movement)?;
     let player = state.get_player_mut(pc_id)?;
-    let entity_id = player.get_id();
+    if player.get_skyway_ride().is_some() {
+        return Ok(());
+    }
     player.set_position(pos);
     if let Some(angle) = angle {
         player.set_rotation(angle);
     }
     let chunk = player.get_chunk_coords();
     state.entity_map.update(entity_id, Some(chunk), true);
+    state.entity_map.for_each_around(entity_id, |client| {
+        if client.get_player_id().ok() != Some(pc_id) {
+            client.send_payload(packet.clone());
+        }
+    });
+    crate::escort::record_movement(state, pc_id, pos, packet_id == P_FE2CL_PC_STOP);
     Ok(())
 }

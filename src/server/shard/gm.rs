@@ -2,8 +2,9 @@ use std::time::{Duration, SystemTime};
 
 use crate::{
     chunk::{InstanceID, TickMode},
+    database::{db_get, DbImpl as _},
     defines::*,
-    entity::{Combatant, Egg, Entity, EntityID, PlayerSearchQuery, NPC},
+    entity::{Combatant, Egg, Entity, EntityID, Player, PlayerSearchQuery, NPC},
     enums::*,
     error::*,
     item::Item,
@@ -599,8 +600,17 @@ pub fn gm_kick_player(
         .execute(state)
         .ok_or_else(|| helpers::send_search_fail(client, search_query))?;
 
-    let client = state.get_player(pc_id).unwrap().get_client().unwrap();
+    let target = state.get_player(pc_id)?.get_client().ok_or_else(|| {
+        FFError::build(Severity::Warning, format!("Player {} is offline", pc_id))
+    })?;
+    kick_player(&target, state)
+}
 
+pub(super) fn kick_player(client: &FFClient, state: &mut ShardServerState) -> FFResult<()> {
+    let pc_id = client.get_player_id()?;
+    // disconnect() clears client metadata, so the regular disconnect
+    // callback will no longer see this player to remove and save it.
+    let player = Player::remove_from_state(pc_id, state);
     let pkt = sP_FE2CL_REP_PC_EXIT_SUCC {
         iID: pc_id,
         iExitCode: EXIT_CODE_REQ_BY_GM as i32,
@@ -608,6 +618,11 @@ pub fn gm_kick_player(
 
     client.send_packet(P_FE2CL_REP_PC_EXIT_SUCC, &pkt);
     client.disconnect();
+    tokio::spawn(async move {
+        let db = db_get();
+        let _snapshot = db.snapshots.read().await;
+        log_if_failed(db.save_player(&player).await);
+    });
     Ok(())
 }
 

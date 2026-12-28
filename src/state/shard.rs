@@ -11,7 +11,7 @@ use crate::{
     config::config_get,
     defines::*,
     entity::{Combatant, Egg, Entity, EntityID, Group, Player, Slider, NPC},
-    enums::{BuffID, ItemType},
+    enums::{BuffID, ItemLocation, ItemType},
     error::{log, log_if_failed, FFError, FFResult, Severity},
     helpers,
     item::Item,
@@ -255,48 +255,94 @@ impl ShardServerState {
         ))
     }
 
-    pub fn check_for_expired_vehicles(&mut self, time: SystemTime) {
-        log(Severity::Debug, "Checking for expired vehicles");
-        let pc_ids: Vec<i32> = self.entity_map.get_player_ids().collect();
-        let mut pc_ids_dismounted = Vec::with_capacity(pc_ids.len());
-        for pc_id in pc_ids {
-            let player = self.get_player_mut(pc_id).unwrap();
-            for (location, slot_num) in player.find_items_any(|item| item.ty == ItemType::Vehicle) {
-                let vehicle_slot = player.get_item_mut(location, slot_num).unwrap();
-                if let Some(expiry_time) = vehicle_slot.unwrap().get_expiry_time() {
-                    if time > expiry_time {
-                        vehicle_slot.take();
-
-                        // dismount
-                        let client = player.get_client().unwrap();
-                        if player.vehicle_speed.is_some() {
-                            player.vehicle_speed = None;
-                            let pkt = sP_FE2CL_PC_VEHICLE_OFF_SUCC::default();
-                            client.send_packet(P_FE2CL_PC_VEHICLE_OFF_SUCC, &pkt);
-                            pc_ids_dismounted.push(pc_id);
-                        }
-
-                        // delete
-                        if let Some(pkt) = log_if_failed(
-                            PacketBuilder::new(P_FE2CL_PC_DELETE_TIME_LIMIT_ITEM)
-                                .with(&sP_FE2CL_PC_DELETE_TIME_LIMIT_ITEM { iItemListCount: 1 })
-                                .with(&sTimeLimitItemDeleteInfo2CL {
-                                    eIL: location as i32,
-                                    iSlotNum: slot_num as i32,
-                                })
-                                .build(),
-                        ) {
-                            client.send_payload(pkt);
-                        }
-                    }
+    /// A client cancelling its trade already closed its own window. Return the
+    /// peer notification so server-initiated cancellation can notify both sides.
+    pub(crate) fn cancel_trade(
+        &mut self,
+        pc_id: i32,
+    ) -> FFResult<sP_FE2CL_REP_PC_TRADE_CONFIRM_CANCEL> {
+        let trade_id = self.get_player_mut(pc_id)?.trade_id.take().ok_or_else(|| {
+            FFError::build(Severity::Warning, format!("Player {pc_id} is not trading"))
+        })?;
+        // A settlement already writing to the database has consumed the context.
+        // Clearing the ID invalidates its snapshot; the writer sends both aborts.
+        let trade = self.ongoing_trades.remove(&trade_id).ok_or_else(|| {
+            FFError::build(Severity::Info, "Trade already settling or expired".to_owned())
+        })?;
+        let resp = sP_FE2CL_REP_PC_TRADE_CONFIRM_CANCEL {
+            iID_Request: pc_id,
+            iID_From: trade.get_id_from(),
+            iID_To: trade.get_id_to(),
+        };
+        if let Ok(peer) = self.get_player_mut(trade.get_other_id(pc_id)?) {
+            if peer.trade_id == Some(trade_id) {
+                peer.trade_id = None;
+                if let Some(client) = peer.get_client() {
+                    client.send_packet(P_FE2CL_REP_PC_TRADE_CONFIRM_CANCEL, &resp);
                 }
             }
         }
+        Ok(resp)
+    }
 
-        for pc_id in pc_ids_dismounted {
-            let player = self.get_player(pc_id).unwrap();
-            helpers::broadcast_state(pc_id, player.get_state_bit_flag(), self);
+    pub fn check_for_expired_vehicles(&mut self, time: SystemTime) {
+        log(Severity::Debug, "Checking for expired vehicles");
+        let pc_ids: Vec<i32> = self.entity_map.get_player_ids().collect();
+        for pc_id in pc_ids {
+            log_if_failed(self.expire_player_vehicles(pc_id, time));
         }
+    }
+
+    fn expire_player_vehicles(&mut self, pc_id: i32, time: SystemTime) -> FFResult<()> {
+        let player = self.get_player(pc_id)?;
+        // Occupied slots are locked during trade. Scanning them is read-only.
+        let expired = player.find_items_any(|item| {
+            item.ty == ItemType::Vehicle && item.get_expiry_time().is_some_and(|end| time > end)
+        });
+        if expired.is_empty() {
+            return Ok(());
+        }
+        let client = player.get_client();
+        if player.trade_id.is_some() {
+            let cancel = log_if_failed(self.cancel_trade(pc_id));
+            if let (Some(client), Some(cancel)) = (&client, cancel) {
+                client.send_packet(P_FE2CL_REP_PC_TRADE_CONFIRM_CANCEL, &cancel);
+            }
+        }
+
+        let player = self.get_player_mut(pc_id)?;
+        let equipped = expired.contains(&(ItemLocation::Equip, EQUIP_SLOT_VEHICLE as usize));
+        for (location, slot_num) in expired {
+            player.get_item_mut(location, slot_num)?.take();
+            if let Some(client) = &client {
+                let pkt = PacketBuilder::new(P_FE2CL_PC_DELETE_TIME_LIMIT_ITEM)
+                    .with(&sP_FE2CL_PC_DELETE_TIME_LIMIT_ITEM { iItemListCount: 1 })
+                    .with(&sTimeLimitItemDeleteInfo2CL {
+                        eIL: location as i32,
+                        iSlotNum: slot_num as i32,
+                    })
+                    .build()?;
+                client.send_payload(pkt);
+            }
+        }
+        if equipped {
+            if player.vehicle_speed.take().is_some() {
+                if let Some(client) = client {
+                    let pkt = sP_FE2CL_PC_VEHICLE_OFF_SUCC::default();
+                    client.send_packet(P_FE2CL_PC_VEHICLE_OFF_SUCC, &pkt);
+                }
+                helpers::broadcast_state(pc_id, player.get_state_bit_flag(), self);
+            }
+            let change = sP_FE2CL_PC_EQUIP_CHANGE {
+                iPC_ID: pc_id,
+                iEquipSlotNum: EQUIP_SLOT_VEHICLE as i32,
+                EquipSlotItem: sItemBase::default(),
+            };
+            self.entity_map.for_each_around(EntityID::Player(pc_id), |client| {
+                client.send_packet(P_FE2CL_PC_EQUIP_CHANGE, &change);
+            });
+        }
+        Ok(())
     }
 
     pub fn tick_garbage_collection(&mut self) {
@@ -319,27 +365,24 @@ impl ShardServerState {
     pub fn tick_groups(&mut self) {
         for group in self.groups.values() {
             let (pc_group_data, npc_group_data) = group.get_member_data(self);
-            let mut pkt = PacketBuilder::new(P_FE2CL_PC_GROUP_JOIN_SUCC).with(
-                &sP_FE2CL_PC_GROUP_MEMBER_INFO {
-                    iID: unused!(),
-                    iMemberPCCnt: pc_group_data.len() as i32,
-                    iMemberNPCCnt: npc_group_data.len() as i32,
-                },
-            );
-
-            for pc_data in &pc_group_data {
-                pkt.push(pc_data);
-            }
-            for npc_data in &npc_group_data {
-                pkt.push(npc_data);
-            }
-
-            if let Some(pkt) = log_if_failed(pkt.build()) {
-                for eid in group.get_member_ids() {
-                    let entity = self.entity_map.get_entity_raw(*eid).unwrap();
-                    if let Some(client) = entity.get_client() {
-                        client.send_payload(pkt.clone());
-                    }
+            for recipient in &pc_group_data {
+                let Some(client) = self.entity_map.get_entity_raw(EntityID::Player(recipient.iPC_ID))
+                    .and_then(|entity| entity.get_client()) else { continue };
+                let mut pkt = PacketBuilder::new(P_FE2CL_PC_GROUP_MEMBER_INFO).with(
+                    &sP_FE2CL_PC_GROUP_MEMBER_INFO {
+                        iID: recipient.iPC_ID,
+                        iMemberPCCnt: pc_group_data.len() as i32,
+                        iMemberNPCCnt: npc_group_data.len() as i32,
+                    },
+                );
+                for pc_data in &pc_group_data {
+                    pkt.push(pc_data);
+                }
+                for npc_data in &npc_group_data {
+                    pkt.push(npc_data);
+                }
+                if let Some(pkt) = log_if_failed(pkt.build()) {
+                    client.send_payload(pkt);
                 }
             }
         }
@@ -360,9 +403,25 @@ impl ShardServerState {
                     log_if_failed(crate::infection::tick(pc_id, self));
                 }
                 BuffEffect::Infection { .. } => {}
-                BuffEffect::HealEntity { target, amount } => {
-                    if let Some(combatant) = log_if_failed(self.get_combatant_mut(target)) {
-                        combatant.heal(amount);
+                BuffEffect::HealEntity { target, permille_max_hp } => {
+                    let EntityID::Player(pc_id) = target else { continue; };
+                    let Some(player) = log_if_failed(self.get_player_mut(pc_id)) else { continue; };
+                    if player.is_dead() { continue; }
+                    let healed = player.heal(player.get_max_hp() * permille_max_hp / 1000);
+                    if healed == 0 { continue; }
+                    let tick = sP_FE2CL_CHAR_TIME_BUFF_TIME_TICK {
+                        eCT: player.get_char_type() as i32,
+                        iID: pc_id,
+                        iTB_ID: BuffID::Heal as i16,
+                    };
+                    let result = sSkillResult_Heal_HP {
+                        eCT: tick.eCT, iID: pc_id, iHealHP: healed, iHP: player.get_hp(),
+                    };
+                    if let Some(pkt) = log_if_failed(
+                        PacketBuilder::new(P_FE2CL_CHAR_TIME_BUFF_TIME_TICK)
+                            .with(&tick).with(&result).build(),
+                    ) {
+                        self.entity_map.for_each_around(target, |c| c.send_payload(pkt.clone()));
                     }
                 }
                 BuffEffect::DamageEntity {
@@ -380,7 +439,9 @@ impl ShardServerState {
                     percent_max_hp,
                 } => {
                     if let Some(combatant) = log_if_failed(self.get_combatant_mut(target)) {
-                        let damage = combatant.get_max_hp() * percent_max_hp / 100;
+                        // OpenFusion Buffs::tickDrain truncates each tick before
+                        // combining the two ticks into one damage packet.
+                        let damage = combatant.get_max_hp() / 100 * percent_max_hp;
                         let dealt = combatant.take_damage(damage, source);
                         let tick_pkt = sP_FE2CL_CHAR_TIME_BUFF_TIME_TICK {
                             eCT: combatant.get_char_type() as i32,

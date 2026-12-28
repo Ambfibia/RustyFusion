@@ -106,6 +106,7 @@ fn unstable_nano_accepts_only_its_own_tunes() {
     let reply = next_reply(&mut rx);
     assert_eq!(reply.id(), P_FE2CL_REP_NANO_TUNE_SUCC);
     assert_eq!({ reply.get::<sP_FE2CL_REP_NANO_TUNE_SUCC>().unwrap().iSkillID }, 287);
+    assert_eq!(next_reply(&mut rx).id(), P_FE2CL_REP_NANO_EQUIP_SUCC);
 
     // Ben/Ghostfreak/Upgrade's tune 285 and Coop's former tune 210 are foreign to 39
     for foreign in [285, 210, 288] {

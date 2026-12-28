@@ -1,5 +1,4 @@
 use crate::{
-    chunk::TickMode,
     defines::{RANGE_INTERACT, RANGE_TRIGGER},
     entity::{Combatant, Entity, EntityID},
     enums::{ItemLocation, ItemType, MissionType, TaskType},
@@ -185,11 +184,13 @@ fn start_requested_task_with_reply(pkt:&sP_CL2FE_REQ_PC_TASK_START,client:&FFCli
                     ),
                 ));
             }
+            if escort_npc.is_dead() || escort_npc.mission_escort.is_some()
+                || escort_npc.group_id.is_some() && escort_npc.group_id != player.group_id
+            {
+                return Err(FFError::build(Severity::Warning,
+                    format!("Escort NPC {} is dead or already assigned", escort_npc_id)));
+            }
             if task_def.escort_follows_player {
-                if escort_npc.is_dead() || escort_npc.mission_escort.is_some() {
-                    return Err(FFError::build(Severity::Warning,
-                        format!("Escort NPC {} is dead or already assigned", escort_npc_id)));
-                }
                 // GotoLocation completes at trigger distance, then the client
                 // immediately starts its outgoing escort. Requiring interaction
                 // distance here strands Eduardo's 575 -> 576 chain.
@@ -245,6 +246,9 @@ fn start_requested_task_with_reply(pkt:&sP_CL2FE_REQ_PC_TASK_START,client:&FFCli
         // only after the journal accepts the task.
         if task_def.obj_escort_npc_type.is_some() {
             task.escort_npc_id = Some(pkt.iEscortNPC_ID);
+            if task_def.escort_follows_player {
+                task.escort_pickup = crate::escort::pickup(player, state.get_npc(pkt.iEscortNPC_ID)?, task_def)?;
+            }
         }
 
         let player = state.get_player_mut(pc_id).unwrap();
@@ -265,17 +269,7 @@ fn start_requested_task_with_reply(pkt:&sP_CL2FE_REQ_PC_TASK_START,client:&FFCli
         }
 
         if task_def.obj_escort_npc_type.is_some() {
-            if task_def.escort_follows_player {
-                crate::escort::start(state, pkt.iEscortNPC_ID, pc_id, pkt.iTaskNum);
-            } else {
-                let npc = state.get_npc_mut(pkt.iEscortNPC_ID).unwrap();
-                if let Some(path) = &mut npc.path {
-                    path.start();
-                } else if npc.loose_follow.is_none() {
-                    npc.loose_follow = Some(EntityID::Player(pc_id));
-                }
-                state.entity_map.set_tick(EntityID::NPC(pkt.iEscortNPC_ID), TickMode::Always).unwrap();
-            }
+            crate::escort::start(state, pkt.iEscortNPC_ID, pc_id, pkt.iTaskNum);
         }
         let player = state.get_player_mut(pc_id).unwrap();
 
@@ -468,6 +462,20 @@ pub fn task_end(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) 
             None
         };
 
+        // A shared exit NPC is not proof of arrival in the correct lair.
+        if matches!(task_def.task_type, TaskType::GotoLocation) && task_def.prereq_map_num.is_none() {
+            if let Some(next) = task_def.succ_task_id {
+                if let Some(destination) = tdata_get().get_task_definition(next)?.prereq_map_num {
+                    if player.get_mapnum() != destination {
+                        return Err(FFError::build(
+                            Severity::Warning,
+                            format!("Task {} requires arrival on map {destination}", pkt.iTaskNum),
+                        ));
+                    }
+                }
+            }
+        }
+
         // check target npc type + proximity
         if let Some(target_npc_type) = branch.map(|(_,c)|c.npc).or(task_def.obj_npc_type) {
             let target_npc_id = pkt.iNPC_ID;
@@ -523,6 +531,9 @@ pub fn task_end(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) 
         }
 
         // check escort NPC is alive (and at destination, if pathed)
+        if task_def.escort_follows_player && task.escort_npc_id.is_none() {
+            return Err(FFError::build(Severity::Warning, "Escort has not been assigned".into()));
+        }
         if let Some(escort_npc_id) = task.escort_npc_id {
             let escort_npc = state.get_npc(escort_npc_id)?;
             if task_def.escort_follows_player {
@@ -535,6 +546,15 @@ pub fn task_end(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) 
                     state.entity_map.validate_proximity(
                         &[EntityID::Player(pc_id), EntityID::NPC(pkt.iNPC_ID), EntityID::NPC(escort_npc_id)],
                         500,
+                    )?;
+                } else if succ_task_id.and_then(|id| tdata_get().get_task_definition(id).ok())
+                    .is_some_and(|next| next.escort_follows_player && next.obj_escort_npc_type == Some(escort_npc.ty))
+                {
+                    // While the companion catches up, keep this leg active.
+                    // Releasing it out of START range would strand both legs.
+                    state.entity_map.validate_proximity(
+                        &[EntityID::Player(pc_id), EntityID::NPC(escort_npc_id)],
+                        RANGE_INTERACT,
                     )?;
                 }
             } else if task_def.obj_npc_type.is_some()

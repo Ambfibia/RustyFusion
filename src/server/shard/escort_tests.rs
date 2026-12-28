@@ -26,6 +26,14 @@ fn fixture() -> (
     HashMap<usize, FFClient>,
     tokio::sync::mpsc::UnboundedReceiver<ClientMessage>,
 ) {
+    fixture_in(None)
+}
+
+fn fixture_in(instance_num: Option<u32>) -> (
+    ShardServerState,
+    HashMap<usize, FFClient>,
+    tokio::sync::mpsc::UnboundedReceiver<ClientMessage>,
+) {
     tdata_init().unwrap();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let client = FFClient::new(
@@ -45,6 +53,7 @@ fn fixture() -> (
     player.set_level(36).unwrap();
     player.instance_id = InstanceID {
         map_num: 143,
+        instance_num,
         ..Default::default()
     };
     player.set_position(BASE);
@@ -55,7 +64,8 @@ fn fixture() -> (
     let chunk = player.get_chunk_coords();
     let eid = state.entity_map.track(Box::new(player), TickMode::Always);
     state.entity_map.update(eid, Some(chunk), false);
-    for (id, ty, offset) in [(NPC_ID, 2567, 0), (TARGET_ID, 1588, 2000)] {
+    // Deliver the escort to the inside door before leaving the instance.
+    for (id, ty, offset) in [(NPC_ID, 2567, 0), (TARGET_ID, 1593, 2000)] {
         let npc = NPC::new(
             id,
             ty,
@@ -215,8 +225,49 @@ fn eduardo_goto_trigger_starts_outgoing_escort_before_interaction_range() {
             .task_id,
         576
     );
-    assert!(!std::iter::from_fn(|| rx.try_recv().ok())
-        .any(|msg| matches!(msg, ClientMessage::SendPacket(p) if p.id() == P_FE2CL_REP_PC_TASK_START_FAIL)));
+    let packets: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|msg| match msg { ClientMessage::SendPacket(p) => Some(p), _ => None })
+        .collect();
+    assert!(!packets.iter().any(|p| p.id() == P_FE2CL_REP_PC_TASK_START_FAIL));
+    let joined = packets.iter().find(|p| p.id() == P_FE2CL_REP_NPC_GROUP_INVITE_SUCC).unwrap();
+    assert_eq!(joined.read_bytes().len(), 4 + 16 + 112 + 32);
+    let assigned = state.get_npc(NPC_ID).unwrap();
+    assert!(!assigned.interactable);
+    assert!(assigned.group_id.is_some());
+    assert_eq!(assigned.group_id, state.get_player(1).unwrap().group_id);
+    assert!(packets.iter().any(|p| p.id() == P_FE2CL_NPC_EDITOR_SETTINGS
+        && p.get::<NpcEditorSettings>().unwrap().flags & 4 != 0));
+    crate::escort::release(&mut state, NPC_ID, false);
+    assert!(state.get_npc(NPC_ID).unwrap().interactable);
+    assert!(state.get_player(1).unwrap().group_id.is_none());
+    assert!(state.get_npc(NPC_ID).unwrap().group_id.is_none());
+    assert!(state.groups.is_empty());
+}
+
+#[test]
+fn escort_preserves_turns_between_ticks_and_keeps_up_with_short_samples() {
+    let (mut state, clients, _) = fixture();
+    begin(&mut state, &clients, 5209);
+    for (dx, dy) in [(400, 0), (400, 900)] {
+        let pos = Position { x: BASE.x + dx, y: BASE.y + dy, ..BASE };
+        move_player(&mut state, pos);
+        crate::escort::record_movement(&mut state, 1, pos, false);
+    }
+    for _ in 0..4 { NPC::tick(&mut state, NPC_ID); }
+    assert_eq!(state.get_npc(NPC_ID).unwrap().get_position(), Position { x: BASE.x + 400, ..BASE });
+    for _ in 0..12 { NPC::tick(&mut state, NPC_ID); }
+    let pos = state.get_npc(NPC_ID).unwrap().get_position();
+    assert_eq!((pos.x, pos.y), (BASE.x + 400, BASE.y + 700));
+    // At 8 Hz the 800-unit run speed is 100 units per tick, independent of
+    // how many 75-unit network samples arrived in the meantime.
+    for step in 1..=12 {
+        let pos = Position { x: BASE.x + 400, y: BASE.y + 900 + step * 75, ..BASE };
+        move_player(&mut state, pos);
+        crate::escort::record_movement(&mut state, 1, pos, false);
+    }
+    for _ in 0..9 { NPC::tick(&mut state, NPC_ID); }
+    let player = state.get_player(1).unwrap().get_position();
+    assert_eq!(state.get_npc(NPC_ID).unwrap().get_position().distance_to(&player), 200);
 }
 
 #[test]
@@ -394,6 +445,8 @@ fn escort_cancellation_instance_departure_and_teleport_restore_idle_npc() {
         NPC::tick(&mut state, NPC_ID);
         let npc = state.get_npc(NPC_ID).unwrap();
         assert!(npc.mission_escort.is_none());
+        assert!(npc.interactable && npc.group_id.is_none());
+        assert!(state.get_player(1).unwrap().group_id.is_none());
         assert!(npc.ai.is_none());
         assert!(npc.path.is_none());
         assert_eq!(npc.get_position(), BASE);
@@ -501,4 +554,230 @@ fn eduardo_defends_the_leader_only_against_an_in_range_mob_and_stays_on_delivery
     assert!(arrived.x > BASE.x+500);
     crate::escort::release(&mut state, NPC_ID, false);
     assert_eq!(state.get_npc(NPC_ID).unwrap().get_position(), arrived);
+}
+
+#[test]
+fn escort_steps_aside_at_pickup_and_after_the_player_doubles_back() {
+    let (mut state, clients, mut rx) = fixture();
+    begin(&mut state, &clients, 5209);
+    for _ in 0..5 { NPC::tick(&mut state, NPC_ID); }
+    let slot = state.get_npc(NPC_ID).unwrap().get_position();
+    assert!((198..=203).contains(&slot.distance_to(&BASE)));
+    assert_ne!(slot.x, BASE.x);
+    assert_ne!(slot.y, BASE.y);
+
+    let outbound = Position { x: BASE.x + 1200, ..BASE };
+    move_player(&mut state, outbound);
+    for _ in 0..24 { NPC::tick(&mut state, NPC_ID); }
+    let pos = state.get_npc(NPC_ID).unwrap().get_position();
+    assert_eq!(pos, Position { x: BASE.x + 1000, ..BASE });
+    // The leader stops precisely on top of the escort during a turn.
+    move_player(&mut state, pos);
+    for _ in 0..6 { NPC::tick(&mut state, NPC_ID); }
+    let safe = state.get_npc(NPC_ID).unwrap().get_position();
+    assert!((198..=203).contains(&safe.distance_to(&pos)));
+    while rx.try_recv().is_ok() {}
+    for _ in 0..8 { NPC::tick(&mut state, NPC_ID); }
+    assert_eq!(state.get_npc(NPC_ID).unwrap().get_position(), safe);
+    assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|msg|
+        matches!(msg, ClientMessage::SendPacket(p) if p.id() == P_FE2CL_NPC_MOVE)));
+}
+
+#[test]
+fn escort_keeps_the_ramp_and_walks_the_last_short_leg_without_a_group() {
+    let (mut state, clients, mut rx) = fixture();
+    begin(&mut state, &clients, 5209);
+    let group = state.get_npc_mut(NPC_ID).unwrap().group_id.take().unwrap();
+    crate::helpers::remove_group_member(EntityID::NPC(NPC_ID), group, &mut state).unwrap();
+    let turn = Position { x: BASE.x + 300, z: BASE.z + 400, ..BASE };
+    let end = Position { y: BASE.y + 425, ..turn };
+    for pos in [turn, end] {
+        move_player(&mut state, pos);
+        crate::escort::record_movement(&mut state, 1, pos, true);
+    }
+    for _ in 0..5 { NPC::tick(&mut state, NPC_ID); }
+    assert_eq!(state.get_npc(NPC_ID).unwrap().get_position(), turn);
+    for _ in 0..5 { NPC::tick(&mut state, NPC_ID); }
+    assert_eq!(state.get_npc(NPC_ID).unwrap().get_position(), Position { y: BASE.y + 225, ..turn });
+    let moves: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|msg| match msg {
+        ClientMessage::SendPacket(p) if p.id() == P_FE2CL_NPC_MOVE =>
+            Some(p.get::<sP_FE2CL_NPC_MOVE>().unwrap().iMoveStyle),
+        _ => None,
+    }).collect();
+    assert_eq!(moves.first(), Some(&1));
+    assert_eq!(moves.last(), Some(&0));
+}
+
+#[test]
+fn escort_death_during_delivery_replays_the_whole_encounter_in_this_instance() {
+    use crate::{entity::Combatant, skills::{do_basic_attack, AttackContext}};
+    let _ = crate::scripting::scripting_init();
+    let (mut state, clients, mut rx) = fixture_in(Some(813));
+    state.get_player_mut(1).unwrap().set_hp(1000);
+    let instance = state.get_player(1).unwrap().instance_id;
+    const BOSS: i32 = TARGET_ID + 1;
+    const ATTACKER: i32 = BOSS + 1;
+    const OTHER_BOSS: i32 = ATTACKER + 1;
+    for (id, ty, inst) in [(BOSS, 344, instance), (ATTACKER, 59, instance),
+        (OTHER_BOSS, 344, InstanceID { instance_num: Some(814), ..instance })]
+    {
+        let npc = NPC::new(id, ty, BASE, 0, inst).unwrap();
+        let chunk = npc.get_chunk_coords();
+        let key = state.entity_map.track(Box::new(npc), TickMode::Never);
+        state.entity_map.update(key, Some(chunk), false);
+    }
+    let npc = state.get_npc_mut(NPC_ID).unwrap();
+    npc.invulnerable = true;
+    npc.set_rotation(115);
+    begin(&mut state, &clients, 5209);
+    assert!(!state.get_npc(NPC_ID).unwrap().invulnerable);
+    move_player(&mut state, Position { x: BASE.x + 1200, ..BASE });
+    for _ in 0..14 { NPC::tick(&mut state, NPC_ID); }
+    for id in [BOSS, OTHER_BOSS] {
+        let mob = state.get_npc_mut(id).unwrap();
+        mob.take_damage(mob.get_hp(), None);
+        state.entity_map.update(EntityID::NPC(id), None, true);
+    }
+    state.get_player_mut(1).unwrap().mission_journal.mark_enemy_defeated(344);
+    end(&mut state, &clients, 5209, 0).unwrap();
+    begin(&mut state, &clients, 5211);
+    let npc = state.get_npc_mut(NPC_ID).unwrap();
+    assert_ne!(npc.get_position(), BASE);
+    npc.take_damage(npc.get_hp() - 1, None);
+    while rx.try_recv().is_ok() {}
+    do_basic_attack(EntityID::NPC(ATTACKER), &[EntityID::NPC(NPC_ID)], false,
+        AttackContext::default(), &mut state).unwrap();
+    assert!(state.get_npc(NPC_ID).unwrap().is_dead());
+    NPC::tick(&mut state, NPC_ID);
+    for _ in 0..2 { Player::tick(&mut state, 1, &std::time::SystemTime::now()); }
+    let packets: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|msg| match msg {
+        ClientMessage::SendPacket(p) => Some(p),
+        _ => None,
+    }).collect();
+    let failure = packets.iter().position(|p| p.id() == P_FE2CL_REP_PC_TASK_END_FAIL).unwrap();
+    assert_eq!(packets.iter().filter(|p| p.id() == P_FE2CL_REP_PC_TASK_END_FAIL).count(), 1);
+    assert_eq!({ packets[failure].get::<sP_FE2CL_REP_PC_TASK_END_FAIL>().unwrap().iErrorCode }, 11);
+    assert_eq!(packets[failure - 1].id(), P_FE2CL_COMPLETION_BRANCH);
+    let branch = packets[failure - 1].get::<NativeCompletionBranch>().unwrap();
+    assert_eq!((branch.task, branch.next_task), (5211, 5208));
+    assert!(state.get_npc(NPC_ID).unwrap().is_dead(), "death clip must play");
+    begin(&mut state, &clients, 5208);
+    for _ in 0..24 { NPC::tick(&mut state, NPC_ID); }
+    let npc = state.get_npc(NPC_ID).unwrap();
+    assert!(npc.mission_escort.is_none() && npc.group_id.is_none());
+    assert!(npc.interactable && npc.invulnerable);
+    assert_eq!((npc.get_position(), npc.get_rotation()), (BASE, 115));
+    assert!(npc.last_attacked_by.is_none() && npc.target_id.is_none());
+    let hp = npc.get_max_hp();
+    assert_eq!(npc.get_hp(), hp);
+    assert!(!state.get_npc(BOSS).unwrap().is_dead());
+    assert!(state.get_npc(OTHER_BOSS).unwrap().is_dead());
+    let mut exited = false;
+    let mut restored = false;
+    while let Ok(msg) = rx.try_recv() {
+        let ClientMessage::SendPacket(p) = msg else { continue; };
+        if p.id() == P_FE2CL_NPC_EXIT && p.get::<sP_FE2CL_NPC_EXIT>().unwrap().iNPC_ID == NPC_ID {
+            exited = true;
+        }
+        if p.id() == P_FE2CL_NPC_ENTER {
+            let data = p.get::<sP_FE2CL_NPC_ENTER>().unwrap().NPCAppearanceData;
+            if data.iNPC_ID == NPC_ID {
+                assert!(exited);
+                assert_eq!((data.iX, data.iY, data.iZ, data.iHP, data.iAngle), (BASE.x, BASE.y, BASE.z, hp, 115));
+                restored = true;
+            }
+        }
+    }
+    assert!(restored);
+    move_player(&mut state, BASE);
+    let trigger = state.get_npc_mut(TARGET_ID).unwrap();
+    trigger.set_position(BASE);
+    end(&mut state, &clients, 5208, TARGET_ID).unwrap();
+    begin(&mut state, &clients, 5209);
+    let task = &state.get_player(1).unwrap().mission_journal.get_current_tasks()[0];
+    assert_eq!(task.remaining_enemy_defeats[&344], 1);
+    assert!(end(&mut state, &clients, 5209, 0).is_err());
+}
+
+#[test]
+fn escort_without_live_assignment_after_reload_cannot_be_handed_in() {
+    let (mut state, clients, _) = fixture();
+    let player = state.get_player_mut(1).unwrap();
+    player.set_hp(1000);
+    let mut restored: Task = tdata_get().get_task_definition(5209).unwrap().into();
+    restored.set_remaining_enemy_defeats([0; 3]);
+    player.mission_journal.start_task(restored, 36).unwrap();
+    assert!(end(&mut state, &clients, 5209, 0).is_err());
+    Player::tick(&mut state, 1, &std::time::SystemTime::now());
+    assert!(state.get_player(1).unwrap().mission_journal.get_current_tasks()[0].failed);
+    begin(&mut state, &clients, 5208);
+}
+
+#[test]
+fn escort_yields_to_an_oncoming_player_then_falls_in_behind() {
+    let (mut state, clients, _) = fixture();
+    begin(&mut state, &clients, 5209);
+    move_player(&mut state, Position { x: BASE.x + 1200, ..BASE });
+    for _ in 0..12 { NPC::tick(&mut state, NPC_ID); }
+    for n in (0..12).rev() {
+        let pos = Position { x: BASE.x + n * 100, ..BASE };
+        move_player(&mut state, pos);
+        NPC::tick(&mut state, NPC_ID);
+        let follower = state.get_npc(NPC_ID).unwrap().get_position();
+        assert!(pos.distance_to(&follower) >= 135, "overlap at {n}: {follower:?}");
+    }
+    for _ in 0..5 { NPC::tick(&mut state, NPC_ID); }
+    assert_eq!(state.get_npc(NPC_ID).unwrap().get_position(), Position { x: BASE.x + 200, ..BASE });
+}
+
+#[test]
+fn escort_stays_assigned_until_the_next_leg_can_start() {
+    let (mut state, clients, _) = fixture();
+    begin(&mut state, &clients, 5209);
+    state.get_player_mut(1).unwrap().mission_journal.mark_enemy_defeated(344);
+    move_player(&mut state, Position { x: BASE.x + 1800, ..BASE });
+    assert!(end(&mut state, &clients, 5209, 0).is_err());
+    for _ in 0..15 { NPC::tick(&mut state, NPC_ID); }
+    end(&mut state, &clients, 5209, 0).unwrap();
+    begin(&mut state, &clients, 5211);
+    assert_eq!(state.get_npc(NPC_ID).unwrap().mission_escort.as_ref().unwrap().task_id, 5211);
+}
+
+#[test]
+fn escort_retries_at_local_trigger_instead_of_the_previous_map() {
+    use crate::entity::Combatant;
+    for (approach, leg, ty, map, level) in [(575, 576, 1007, 11, 3), (5233, 5229, 3338, 147, 18),
+        (5235, 5236, 3342, 149, 28)]
+    {
+        let (mut state, clients, mut rx) = fixture();
+        let player = state.get_player_mut(1).unwrap();
+        player.instance_id.map_num = map;
+        let instance = player.instance_id;
+        player.set_level(level).unwrap();
+        player.set_hp(1000);
+        player.unlock_nano(3).unwrap();
+        player.mission_journal.remove_task(5208).unwrap();
+        player.mission_journal.start_task(tdata_get().get_task_definition(approach).unwrap().into(), level).unwrap();
+        player.mission_journal.complete_task(approach).unwrap();
+        move_player(&mut state, BASE);
+        state.entity_map.update(EntityID::NPC(NPC_ID), None, false);
+        state.entity_map.untrack(EntityID::NPC(NPC_ID));
+        let npc = NPC::new(NPC_ID, ty, BASE, 0, instance).unwrap();
+        let chunk = npc.get_chunk_coords();
+        let id = state.entity_map.track(Box::new(npc), TickMode::Never);
+        state.entity_map.update(id, Some(chunk), false);
+        begin(&mut state, &clients, leg);
+        let npc = state.get_npc_mut(NPC_ID).unwrap();
+        assert!(npc.as_combatant().is_some());
+        npc.take_damage(npc.get_max_hp(), None);
+        Player::tick(&mut state, 1, &std::time::SystemTime::now());
+        let branch = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|msg| match msg {
+            ClientMessage::SendPacket(p) if p.id() == P_FE2CL_COMPLETION_BRANCH =>
+                Some(*p.get::<NativeCompletionBranch>().unwrap()),
+            _ => None,
+        }).unwrap();
+        assert_eq!((branch.task, branch.npc, branch.next_task), (leg, ty, approach));
+        begin(&mut state, &clients, approach);
+        assert_eq!(state.get_player(1).unwrap().mission_journal.get_current_task_ids(), [approach]);
+    }
 }

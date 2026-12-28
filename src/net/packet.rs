@@ -1318,6 +1318,14 @@ pub struct sP_CL2FE_REQ_PC_BANK_OPEN {
 }
 impl FFPacket for sP_CL2FE_REQ_PC_BANK_OPEN {}
 
+/// The native 0104 shop displays up to 50 listings. The ffproto layout has 20.
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct sP_FE2CL_REP_PC_VENDOR_TABLE_UPDATE_SUCC {
+    pub item: [sItemVendor; crate::defines::SIZEOF_VENDOR_TABLE_SLOT as usize],
+}
+impl FFPacket for sP_FE2CL_REP_PC_VENDOR_TABLE_UPDATE_SUCC {}
+
 /// The bank contents. Also shadows `ffproto`, which still describes the
 /// smaller pre-expansion bank.
 #[repr(packed(4))]

@@ -25,6 +25,7 @@ use crate::{
 type Rx = tokio::sync::mpsc::UnboundedReceiver<ClientMessage>;
 
 const PC_ID: i32 = 1;
+const FUSION_SPAWN: i32 = 249;
 const CORRUPT_MOB: i32 = 75;
 const PLAIN_MOB: i32 = 59;
 const SKILL: i16 = 118;
@@ -223,6 +224,71 @@ fn roll_uses_the_table_weight() {
 }
 
 #[test]
+fn every_placed_corruption_caster_drains_the_countered_nano() {
+    let (mut state, mut rx) = fixture(2_000_000_220, PLAIN_MOB);
+    use_nano(&mut state, Some(CombatStyle::Adaptium));
+    // Pick one real placement per type, including group members and bosses.
+    let mut casters = std::collections::BTreeMap::new();
+    for id in state.entity_map.get_npc_ids() {
+        let npc = state.get_npc(id).unwrap();
+        if let Some(attack) = tdata_get().get_npc_stats(npc.ty).unwrap().corruption {
+            casters.entry(npc.ty).or_insert((id, attack));
+        }
+    }
+    assert!(casters.contains_key(&FUSION_SPAWN));
+    let mut skills = std::collections::BTreeSet::new();
+    for (ty, (id, attack)) in casters {
+        let npc = state.get_npc_mut(id).unwrap();
+        assert!(npc.ai.is_some(), "NPC {ty} has no AI");
+        npc.acquire_target(EntityID::Player(PC_ID));
+        let chunk = npc.get_chunk_coords();
+        let pos = npc.get_position();
+        let player = state.get_player_mut(PC_ID).unwrap();
+        player.set_instance_id(chunk.i);
+        player.set_position(pos);
+        player.set_hp(player.get_max_hp());
+        state.entity_map.update(EntityID::Player(PC_ID), Some(chunk), false);
+        set_stamina(&mut state, 150);
+        drain(&mut rx);
+
+        let skill = tdata_get().get_skill(attack.skill_id).unwrap();
+        assert_eq!(skill.skill_type, SkillType::CorruptionAttack, "NPC {ty}");
+        assert!(begin(&mut state, id), "NPC {ty} did not start");
+        let cast = ready(&drain(&mut rx));
+        assert_eq!({ cast.iSkillID }, attack.skill_id, "NPC {ty}");
+        assert!(finish(id, &mut state).unwrap(), "NPC {ty} interrupted");
+        let (header, result) = hit(&drain(&mut rx));
+        assert_eq!({ header.iStyle }, { cast.iStyle }, "NPC {ty}");
+        assert_eq!({ result.iHitFlag } as u32, HF_BIT_STYLE_LOSE, "NPC {ty}");
+        assert_eq!({ result.iNanoStamina }, 60, "NPC {ty}");
+        assert_eq!(pc_stamina(&state), 60, "NPC {ty}");
+        skills.insert(attack.skill_id);
+    }
+    for id in [118, 119, 120, 180, 182] {
+        assert!(skills.contains(&id), "no placed caster for skill {id}");
+    }
+}
+
+#[test]
+fn patrol_cast_uses_the_encounter_origin_instead_of_its_table_spawn() {
+    let id = 2_000_000_221;
+    let (mut state, mut rx) = fixture(id, CORRUPT_MOB);
+    let npc = state.get_npc_mut(id).unwrap();
+    npc.spawn_position.x += 9000;
+    npc.target_id = None;
+    npc.acquire_target(EntityID::Player(PC_ID));
+    use_nano(&mut state, Some(CombatStyle::Blastons));
+    assert!(begin(&mut state, id));
+    assert!(finish(id, &mut state).unwrap());
+    assert_eq!({ hit(&drain(&mut rx)).1.iNanoStamina }, 60);
+    assert!(begin(&mut state, id));
+    let old_spawn = state.get_npc(id).unwrap().spawn_position;
+    state.get_player_mut(PC_ID).unwrap().set_position(old_spawn);
+    assert!(!finish(id, &mut state).unwrap());
+    assert_eq!(only(&drain(&mut rx), P_FE2CL_NPC_SKILL_CANCEL).len(), 1);
+}
+
+#[test]
 fn windup_broadcasts_ready_and_protects_the_mob() {
     let npc_id = 2_000_000_203;
     let (mut state, mut rx) = fixture(npc_id, CORRUPT_MOB);
@@ -288,7 +354,30 @@ fn losing_on_low_stamina_knocks_the_nano_out() {
     assert_eq!({ r.iHitFlag } as u32, HF_BIT_STYLE_LOSE);
     assert_eq!({ r.iNanoStamina }, 0);
     assert_eq!({ r.bNanoDeactive }, 1);
-    assert_eq!(pc_stamina(&state), 0);
+    let player = state.get_player(PC_ID).unwrap();
+    assert!(player.get_active_nano().is_none());
+    assert_eq!(player.get_nano(1).unwrap().get_stamina(), 0);
+    assert_eq!(only(&pkts, P_FE2CL_NANO_ACTIVE).len(), 1);
+}
+
+#[test]
+fn dismissing_the_nano_during_windup_spares_its_stamina_but_not_player_hp() {
+    let id = 2_000_000_223;
+    let (mut state, mut rx) = fixture(id, FUSION_SPAWN);
+    use_nano(&mut state, Some(CombatStyle::Cosmix));
+    assert!(begin(&mut state, id));
+    assert_eq!({ ready(&drain(&mut rx)).iStyle }, CombatStyle::Blastons as i16);
+    use_nano(&mut state, None);
+    assert!(finish(id, &mut state).unwrap());
+    let pkts = drain(&mut rx);
+    let (_, result) = hit(&pkts);
+    assert_eq!({ result.iHitFlag } as u32, HF_BIT_STYLE_TIE);
+    assert_eq!({ result.iDamage }, 172);
+    assert_eq!({ result.iActiveNanoSlotNum }, -1);
+    assert_eq!({ result.iNanoID }, 0);
+    assert_eq!({ result.bNanoDeactive }, 0);
+    assert_eq!(state.get_player(PC_ID).unwrap().get_nano(3).unwrap().get_stamina(), 150);
+    assert!(only(&pkts, P_FE2CL_NANO_ACTIVE).is_empty());
 }
 
 #[test]
@@ -314,6 +403,7 @@ fn swapping_to_the_winning_nano_wins_and_hits_back() {
     // damage skill, before the HIT itself
     let succ = only(&pkts, P_FE2CL_NANO_SKILL_USE_SUCC);
     assert_eq!(succ.len(), 1);
+    assert!(only(&pkts, P_FE2CL_NANO_SKILL_USE).is_empty());
     let mut reader = PacketReader::new(succ[0]);
     let head = *reader.get_struct::<sP_FE2CL_NANO_SKILL_USE_SUCC>().unwrap();
     assert_eq!({ head.eST }, SkillType::Damage as i32);
@@ -456,6 +546,9 @@ fn losing_the_target_cancels_the_windup() {
     assert_cancelled(2_000_000_216, |state| {
         state.get_npc_mut(2_000_000_216).unwrap().target_id = None;
     });
+    assert_cancelled(2_000_000_222, |state| {
+        state.get_player_mut(PC_ID).unwrap().invulnerable = true;
+    });
 }
 
 #[test]
@@ -482,6 +575,69 @@ fn tick(state: &mut ShardServerState, npc_id: i32, times: usize) {
     for _ in 0..times {
         NPC::tick(state, npc_id);
     }
+}
+
+#[test]
+fn level_two_fusion_spawn_keeps_five_percent_even_on_first_contact() {
+    let id = 2_000_000_225;
+    let (mut state, mut rx) = fixture(id, FUSION_SPAWN);
+    use_nano(&mut state, Some(CombatStyle::Blastons));
+    // Exercise every possible draw of the production roll, including both boundary values.
+    let mut casts = 0;
+    for draw in 0..2000 {
+        let npc = state.get_npc_mut(id).unwrap();
+        npc.reset();
+        npc.acquire_target(EntityID::Player(PC_ID));
+        let started = with_roll(draw * 1000, || try_begin(id, &mut state).unwrap());
+        assert_eq!(started, draw < 100, "roll {draw}");
+        if started {
+            let pkt = ready(&drain(&mut rx));
+            assert_eq!({ pkt.iSkillID }, SKILL);
+            assert_eq!({ pkt.iStyle }, CombatStyle::Adaptium as i16);
+            casts += 1;
+        }
+    }
+    assert_eq!(casts, 100);
+}
+
+#[test]
+fn level_two_fusion_spawn_ai_drains_exact_remaining_stamina_and_clears_passive() {
+    let id = 2_000_000_224;
+    let (mut state, mut rx) = fixture(id, FUSION_SPAWN);
+    let _ = scripting_init();
+    scripting_get().lock().remove_npc(id);
+    let npc = state.get_npc_mut(id).unwrap();
+    assert_eq!(npc.get_level(), 2);
+    npc.ai = crate::ai::make_for_npc(npc, false).0;
+    assert_eq!(npc.ai.as_deref(), Some("mob"));
+    use_nano(&mut state, Some(CombatStyle::Adaptium));
+    set_stamina(&mut state, 90);
+    let player = state.get_player(PC_ID).unwrap();
+    assert!(player.has_buff(BuffID::UpMoveSpeed, Some(BuffType::Nano)));
+
+    with_roll(99_000, || tick(&mut state, id, 1));
+    let cast = ready(&drain(&mut rx));
+    assert_eq!({ cast.iSkillID }, SKILL);
+    assert_eq!({ cast.iStyle }, CombatStyle::Cosmix as i16);
+    with_roll(i32::MAX, || tick(&mut state, id, 15));
+    scripting_get().lock().remove_npc(id);
+
+    let pkts = drain(&mut rx);
+    assert!(only(&pkts, P_FE2CL_NPC_ATTACK_PCs).is_empty());
+    let (_, result) = hit(&pkts);
+    assert_eq!({ result.iDamage }, 172);
+    assert_eq!({ result.iHitFlag } as u32, HF_BIT_STYLE_LOSE);
+    assert_eq!({ result.iNanoID }, 2);
+    assert_eq!({ result.iActiveNanoSlotNum }, 0);
+    assert_eq!({ result.iNanoStamina }, 0);
+    assert_eq!({ result.bNanoDeactive }, 1);
+    let player = state.get_player(PC_ID).unwrap();
+    assert!(player.get_active_nano().is_none());
+    assert!(!player.has_buff(BuffID::UpMoveSpeed, Some(BuffType::Nano)));
+    assert_eq!({ result.iConditionBitFlag }, player.get_condition_bit_flag());
+    let dismissed = only(&pkts, P_FE2CL_NANO_ACTIVE);
+    assert_eq!(dismissed.len(), 1);
+    assert_eq!({ dismissed[0].get::<sP_FE2CL_NANO_ACTIVE>().unwrap().Nano.iID }, 0);
 }
 
 #[test]

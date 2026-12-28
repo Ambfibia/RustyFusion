@@ -7,11 +7,30 @@ use crate::{
     error::log_if_failed,
     helpers, skills,
     path::Path,
+    state::ShardServerState,
     tabledata::tdata_get,
     Position,
 };
 
 use super::{with_active_shard, EntityScriptContext};
+
+// A released escort can still exist in the same chunk as a civilian. Check
+// retained targets against the same combat and visibility rules as new ones.
+fn enemy<'a>(state: &'a ShardServerState, npc: &NPC, id: EntityID) -> Option<&'a dyn Combatant> {
+    let target = state.entity_map.get_entity_raw(id)?.as_combatant()?;
+    if target.is_dead() || target.get_team() == npc.get_team()
+        || target.get_chunk_coords().i != npc.instance_id
+    {
+        return None;
+    }
+    if let Some(escort) = target.as_any().downcast_ref::<NPC>().and_then(|n| n.mission_escort.as_ref()) {
+        let owner = state.get_player(escort.player_id).ok()?;
+        if owner.instance_id != npc.instance_id || !npc.visible_to(owner) || !target.visible_to(owner) {
+            return None;
+        }
+    }
+    Some(target)
+}
 
 /// NPC context used in Lua script. Provides NPC bindings to Lua.
 #[derive(Debug, Clone, Copy)]
@@ -315,6 +334,11 @@ impl LuaUserData for NpcScriptContext {
 
             // Helpers
 
+            luau_method!(methods, "can_target" -> "boolean", |lua, this, target: EntityScriptContext| with_active_shard(lua, |state| {
+                let npc = state.get_npc(this.npc_id)?;
+                Ok(enemy(state, npc, target.id()).is_some())
+            }));
+
             luau_method!(methods, "in_attack_range" -> "boolean", |lua, this, ()| with_active_shard(lua, |state| {
                 let npc = state.get_npc(this.npc_id)?;
                 let target_id = match npc.target_id {
@@ -334,28 +358,17 @@ impl LuaUserData for NpcScriptContext {
             }));
 
             luau_method!(methods, "find_nearest_enemy" -> "Entity?", |lua, this, range: u32| with_active_shard(lua, |state| {
-                let (npc_team, npc_pos) = {
-                    let npc = state.get_npc(this.npc_id)?;
-                    (npc.get_team(), npc.get_position())
-                };
+                let nearby = state.entity_map.get_around_entity(EntityID::NPC(this.npc_id));
+                let npc = state.get_npc(this.npc_id)?;
+                let npc_pos = npc.get_position();
 
                 let mut nearest_id: Option<EntityID> = None;
                 let mut nearest_dist = u32::MAX;
 
-                for eid in state.entity_map.get_around_entity(EntityID::NPC(this.npc_id)) {
-                    let entity = match state.entity_map.get_entity_raw(eid) {
-                        Some(e) => e,
-                        None => continue,
-                    };
-                    let cb = match entity.as_combatant() {
-                        Some(cb) => cb,
-                        None => continue,
-                    };
-                    if cb.is_dead() || cb.get_team() == npc_team || cb.get_aggro_factor() <= 0.0 {
-                        continue;
-                    }
+                for eid in nearby {
+                    let Some(cb) = enemy(state, npc, eid) else { continue; };
                     let dist = npc_pos.distance_to(&cb.get_position());
-                    if dist <= range && dist < nearest_dist {
+                    if dist < nearest_dist && cb.in_aggro_range(dist, range) {
                         nearest_dist = dist;
                         nearest_id = Some(eid);
                     }
@@ -403,31 +416,15 @@ impl LuaUserData for NpcScriptContext {
             }));
 
             luau_method!(methods, "find_enemies_in_range" -> "{Entity}", |lua, this, range: u32| with_active_shard(lua, |state| {
-                let (npc_team, npc_pos) = {
-                    let npc = state.get_npc(this.npc_id)?;
-                    (npc.get_team(), npc.get_position())
-                };
-
                 let result = lua.create_table()?;
                 let mut idx = 1;
 
                 let nearby = state.entity_map.get_around_entity(EntityID::NPC(this.npc_id));
+                let npc = state.get_npc(this.npc_id)?;
+                let npc_pos = npc.get_position();
                 for eid in nearby {
-                    let in_range = {
-                        let entity = match state.entity_map.get_entity_raw(eid) {
-                            Some(e) => e,
-                            None => continue,
-                        };
-                        let cb = match entity.as_combatant() {
-                            Some(cb) => cb,
-                            None => continue,
-                        };
-                        if cb.is_dead() || cb.get_team() == npc_team || cb.get_aggro_factor() <= 0.0 {
-                            continue;
-                        }
-                        npc_pos.distance_to(&cb.get_position()) <= range
-                    };
-                    if in_range {
+                    let Some(cb) = enemy(state, npc, eid) else { continue; };
+                    if cb.in_aggro_range(npc_pos.distance_to(&cb.get_position()), range) {
                         result.set(idx, EntityScriptContext::new(eid))?;
                         idx += 1;
                     }

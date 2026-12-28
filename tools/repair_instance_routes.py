@@ -26,6 +26,17 @@ def repair(root):
 
     for map_id in (142, 143, 144):
         change(maps[map_id], 'm_iZoneY', 6, 5)
+    # The old landing points are above open water in 07_05. Keep each
+    # arrival and its return portal together on the native terrain surface.
+    for warp, key, original, landing in (
+        (305, '40011', (398137, 293401, -4941), (376000, 293200, -2854)),
+        (307, '40013', (398245, 293811, -4941), (376400, 293200, -2835)),
+        (309, '40015', (390744, 296285, -4735), (376800, 293200, -2826)),
+    ):
+        for axis, old, new in zip('XYZ', original, landing):
+            change(warps[warp], 'm_iTo' + axis, old, new)
+            if key in npcs:
+                change(npcs[key], 'i' + axis, old, new)
     change(maps[151], 'm_iZoneX', 12, 15)
     change(maps[151], 'm_iZoneY', 15, 9)
     change(warps[317], 'm_iToMapNum', 150, 149)

@@ -153,6 +153,10 @@ impl ScriptingEngine {
         self.scripts.len()
     }
 
+    pub fn has_script(&self, name: &str) -> bool {
+        self.scripts.contains_key(name)
+    }
+
     pub fn get_coroutine_count(&self) -> usize {
         self.coroutines.len()
     }

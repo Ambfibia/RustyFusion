@@ -79,7 +79,7 @@ pub fn shiny_pickup(
                 pc_id,
                 egg_id,
                 effect_id as i16,
-                effect_duration_secs(effect_duration),
+                effect_duration,
                 state,
             )).is_some();
             if !applied { client.send_packet(P_FE2CL_REP_SHINY_PICKUP_SUCC, &sP_FE2CL_REP_SHINY_PICKUP_SUCC { iSkillID: 0, eCSTB: 0 }); }
@@ -112,31 +112,32 @@ pub fn shiny_pickup(
     })
 }
 
-fn effect_duration_secs(duration: std::time::Duration) -> u64 {
-    duration.as_secs()
-}
-
 /// Applies the E.G.G.'s skill to the player who picked it up.
 ///
-/// Passive-drain skills become a timed Land Effect buff; active ones (the
-/// damage and heal eggs) resolve immediately.
+/// Buff skills keep the egg's timer and source. Direct hits resolve immediately.
 fn apply_egg_effect(
     pc_id: i32,
     egg_id: i32,
     skill_id: i16,
-    duration_secs: u64,
+    duration: std::time::Duration,
     state: &mut ShardServerState,
 ) -> FFResult<()> {
     let skill = tdata_get().get_skill(skill_id)?;
     let player_eid = EntityID::Player(pc_id);
     let egg_eid = EntityID::Egg(egg_id);
 
-    let (result, buff_id) = if skill.get_buff_id().is_some() {
+    let (result, buff_id) = if let Some(buff_id) = skill.get_buff_id() {
         let player = state.get_player_mut(pc_id)?;
-        // The E.G.G.'s own duration wins over whatever the skill table says.
-        let buff_id =
-            skills::apply_skill_buff(player, skill, 0, BuffType::LandEffect, None, Some(egg_eid))?;
-        player.override_buff_duration(buff_id, std::time::Duration::from_secs(duration_secs));
+        // Only this egg expires. A Nano or a teammate can supply the same
+        // condition indefinitely, independently of the pickup timer.
+        let buff = skills::BuffInstance::new(
+            BuffType::Shiny,
+            skill.values_a[0],
+            skill.values_b[0],
+            skill.values_c[0],
+            Some(duration),
+        );
+        player.apply_buff(buff_id, buff, Some(egg_eid));
 
         (
             Some(SkillResultPayload::Buff(sSkillResult_Buff {

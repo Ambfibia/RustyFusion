@@ -80,6 +80,7 @@ pub fn trade_offer_accept(
     state: &mut ShardServerState,
 ) -> FFResult<()> {
     let pkt: &sP_CL2FE_REQ_PC_TRADE_OFFER_ACCEPT = pkt.get()?;
+    let mut sender = None;
 
     (|| {
         let trade_id = Uuid::new_v4();
@@ -93,6 +94,20 @@ pub fn trade_offer_accept(
                 "Invalid trade acceptance".to_owned(),
             ));
         }
+        // Consume only an offer addressed to this client. Both windows must
+        // leave the pending state even if the players have moved apart.
+        let player_from = state.get_player_mut(pc_id_other)?;
+        if player_from.trade_offered_to != Some(pc_id) {
+            return Err(FFError::build(
+                Severity::Info,
+                format!("Trade offer from {pc_id_other} to {pc_id} expired"),
+            ));
+        }
+        player_from.trade_offered_to = None;
+        sender = player_from.get_client();
+        let other_client = sender.as_ref().ok_or_else(|| {
+            FFError::build(Severity::Warning, "Trade sender disconnected".to_owned())
+        })?;
         state.entity_map.validate_proximity(
             &[EntityID::Player(pc_id), EntityID::Player(pc_id_other)],
             RANGE_INTERACT,
@@ -107,19 +122,7 @@ pub fn trade_offer_accept(
         let accepting_client = player_to.get_client().ok_or_else(|| {
             FFError::build(Severity::Warning, "Trade recipient disconnected".to_owned())
         })?;
-        let other_client = state.get_player(pc_id_other)?.get_client().ok_or_else(|| {
-            FFError::build(Severity::Warning, "Trade sender disconnected".to_owned())
-        })?;
-        let player_from = state.get_player_mut(pc_id_other)?;
-        if player_from.trade_offered_to != Some(pc_id) {
-            return Err(FFError::build(
-                Severity::Info,
-                format!("Trade offer from {} to {} expired", pkt.iID_From, pc_id),
-            ));
-        } else {
-            player_from.trade_offered_to = None;
-        }
-        player_from.trade_id = Some(trade_id);
+        state.get_player_mut(pc_id_other)?.trade_id = Some(trade_id);
 
         let resp = sP_FE2CL_REP_PC_TRADE_OFFER_SUCC {
             iID_Request: pc_id,
@@ -150,6 +153,9 @@ pub fn trade_offer_accept(
         clients
             .get_sender()
             .send_packet(P_FE2CL_REP_PC_TRADE_OFFER_ABORT, &resp);
+        if let Some(sender) = sender {
+            sender.send_packet(P_FE2CL_REP_PC_TRADE_OFFER_ABORT, &resp);
+        }
     })
 }
 
@@ -449,34 +455,7 @@ pub fn trade_confirm_cancel(
     let client = clients.get_sender();
     let _pkt: &sP_CL2FE_REQ_PC_TRADE_CONFIRM_CANCEL = pkt.get()?;
 
-    let pc_id = client.get_player_id()?;
-    let player = state.get_player_mut(pc_id)?;
-    let trade_id = player.trade_id.ok_or(FFError::build(
-        Severity::Warning,
-        format!("Player {} is not trading", player.get_player_id()),
-    ))?;
-
-    player.trade_id = None;
-
-    let trade = state
-        .ongoing_trades
-        .remove(&trade_id)
-        .ok_or_else(|| FFError::build(Severity::Warning, "Trade expired".to_owned()))?;
-
-    let other_pc_id = trade.get_other_id(pc_id)?;
-    let other_player = state.get_player_mut(other_pc_id)?;
-    other_player.trade_id = None;
-
-    let resp = sP_FE2CL_REP_PC_TRADE_CONFIRM_CANCEL {
-        iID_Request: pc_id,
-        iID_From: trade.get_id_from(),
-        iID_To: trade.get_id_to(),
-    };
-
-    let other_client = other_player
-        .get_client()
-        .ok_or_else(|| FFError::build(Severity::Warning, "Trade peer disconnected".to_owned()))?;
-    other_client.send_packet(P_FE2CL_REP_PC_TRADE_CONFIRM_CANCEL, &resp);
+    state.cancel_trade(client.get_player_id()?)?;
     Ok(())
 }
 

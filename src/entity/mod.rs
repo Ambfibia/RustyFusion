@@ -1,4 +1,4 @@
-use std::{any::Any, collections::HashSet, fmt::Display};
+use std::{any::Any, fmt::Display};
 
 use uuid::Uuid;
 
@@ -69,6 +69,10 @@ pub trait Combatant: Entity {
     fn get_team(&self) -> CombatantTeam;
     fn get_char_type(&self) -> CharType;
     fn get_aggro_factor(&self) -> f32;
+    fn in_aggro_range(&self, distance: u32, range: u32) -> bool {
+        let factor = self.get_aggro_factor();
+        factor > 0.0 && distance <= (range as f32 * factor) as u32
+    }
     fn get_target(&self) -> Option<EntityID>;
     fn is_dead(&self) -> bool;
     fn has_buff(&self, buff_id: BuffID, buff_type: Option<BuffType>) -> bool;
@@ -88,12 +92,13 @@ pub trait Combatant: Entity {
 
 #[derive(Debug, Clone)]
 pub struct Group {
-    members: HashSet<EntityID>,
+    // The first player is the leader. Keep join order across roster updates.
+    members: Vec<EntityID>,
 }
 impl Group {
     pub fn new(creator_id: EntityID) -> Self {
-        let mut members = HashSet::with_capacity(GROUP_MAX_PLAYER_COUNT + GROUP_MAX_NPC_COUNT);
-        members.insert(creator_id);
+        let mut members = Vec::with_capacity(GROUP_MAX_PLAYER_COUNT + GROUP_MAX_NPC_COUNT);
+        members.push(creator_id);
         Self { members }
     }
 
@@ -130,21 +135,19 @@ impl Group {
             }
         }
 
-        self.members.insert(id);
+        self.members.push(id);
         Ok(())
     }
 
     pub fn remove_member(&mut self, id: EntityID) -> FFResult<()> {
-        match self.members.remove(&id) {
-            true => Ok(()),
-            false => Err(FFError::build(
-                Severity::Warning,
-                format!("{:?} is not in the group", id),
-            )),
-        }
+        let index = self.members.iter().position(|&member| member == id).ok_or_else(|| {
+            FFError::build(Severity::Warning, format!("{:?} is not in the group", id))
+        })?;
+        self.members.remove(index);
+        Ok(())
     }
 
-    pub fn get_member_ids(&self) -> &HashSet<EntityID> {
+    pub fn get_member_ids(&self) -> &[EntityID] {
         &self.members
     }
 

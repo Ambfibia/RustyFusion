@@ -928,7 +928,7 @@ impl DbImpl for PostgresDatabase {
         acc_id: BigInt,
         banned_until: SystemTime,
         ban_reason: &str,
-    ) -> FFResult<()> {
+    ) -> FFResult<bool> {
         let mut client = self.get_client().await?;
         let banned_since = util::get_timestamp_sec(SystemTime::now()) as Int;
         let banned_until = util::get_timestamp_sec(banned_until) as Int;
@@ -938,25 +938,13 @@ impl DbImpl for PostgresDatabase {
             &[&acc_id, &banned_since, &banned_until, &ban_reason],
         )
         .await?;
-        if updated == 0 {
-            log(
-                Severity::Warning,
-                &format!("Failed to ban account with ID {}", acc_id),
-            );
-        }
-        Ok(())
+        Ok(updated != 0)
     }
 
-    async fn unban_account(&self, acc_id: BigInt) -> FFResult<()> {
+    async fn unban_account(&self, acc_id: BigInt) -> FFResult<bool> {
         let mut client = self.get_client().await?;
         let updated = Self::exec(&mut client, "unban_account", &[&acc_id]).await?;
-        if updated == 0 {
-            log(
-                Severity::Warning,
-                &format!("Failed to unban account with ID {}", acc_id),
-            );
-        }
-        Ok(())
+        Ok(updated != 0)
     }
 
     async fn update_selected_player(&self, acc_id: BigInt, slot_num: Int) -> FFResult<()> {
@@ -1002,6 +990,14 @@ impl DbImpl for PostgresDatabase {
             }
         }
         Ok(players)
+    }
+
+    async fn has_other_past_player(&self, acc_id: BigInt, pc_uid: BigInt) -> FFResult<bool> {
+        let client = self.get_client().await?;
+        let rows = Self::query(&client, "load_players", &[&acc_id]).await?;
+        Ok(rows.iter().any(|row| {
+            row.get::<_, BigInt>("PlayerId") != pc_uid && row.get::<_, Int>("PayZoneFlag") != 0
+        }))
     }
 
     async fn save_player(&self, player: &Player) -> FFResult<()> {

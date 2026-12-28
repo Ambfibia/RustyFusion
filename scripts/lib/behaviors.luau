@@ -52,8 +52,8 @@ function behaviors.check_retreat(npc: Npc)
     local combat_range = npc:combat_range()
     local should_retreat = false
 
-    if not target:exists() or target:is_dead() then
-        -- Target dead or gone
+    if not target:exists() or not npc:can_target(target) then
+        -- Target dead, gone or no longer a combatant
         should_retreat = true
     else
         -- NPC too far from spawn
@@ -138,7 +138,7 @@ function behaviors.try_attack(npc: Npc)
         return false
     end
 
-    if target:is_dead() then
+    if not npc:can_target(target) then
         npc:clear_target()
         return false
     end

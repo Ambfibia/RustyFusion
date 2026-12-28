@@ -1,11 +1,11 @@
 //! Production 0104 weapon transactions against the accepted weapon table.
 use super::combat::{
     pc_attack_npcs, pc_attack_pcs, pc_grenade_style_fire, pc_grenade_style_ready,
-    pc_projectile_hit, pc_rocket_style_fire, pc_rocket_style_ready,
+    pc_projectile_hit, pc_rocket_style_fire, pc_rocket_style_ready, projectile_attack,
 };
 use crate::{chunk::TickMode, defines::*, entity::{Combatant, Entity, EntityID, Player, NPC}, enums::{ItemLocation, ItemType, WeaponTargetMode}, item::Item,
     net::{packet::{Packet, PacketBuilder, PacketID::*, *}, ClientMap, ClientMessage, ClientMetadata, ClientType, FFClient}, state::ShardServerState, tabledata::{tdata_get,tdata_init}, Position};
-use std::{collections::HashMap, time::{Duration,SystemTime}};
+use std::{collections::HashMap, time::{Duration, Instant, SystemTime}};
 type Rx=tokio::sync::mpsc::UnboundedReceiver<ClientMessage>;
 #[repr(C)] #[derive(Debug,Copy,Clone)] struct Words<const N:usize>([i32;N]);
 impl<const N:usize> FFPacket for Words<N> {}
@@ -44,11 +44,143 @@ fn hit(s:&ShardServerState,targets:&[(i32,i32)],slot:i32)->Packet {
 }
 fn packets(rx:&mut Rx)->Vec<Packet>{std::iter::from_fn(||rx.try_recv().ok()).filter_map(|m|match m{ClientMessage::SendPacket(p)=>Some(p),_=>None}).collect()}
 
+fn attack_results(rx: &mut Rx) -> Vec<sAttackResult> {
+    let packet = packets(rx).into_iter().find(|p| p.id() == P_FE2CL_PC_ATTACK_NPCs_SUCC).unwrap();
+    let mut reader = PacketReader::new(&packet);
+    let count = reader.get_struct::<sP_FE2CL_PC_ATTACK_NPCs_SUCC>().unwrap().iNPCCnt;
+    (0..count).map(|_| *reader.get_struct::<sAttackResult>().unwrap()).collect()
+}
+
+#[test]
+fn missed_shot_respects_weapon_cooldown_without_hitting_or_spending_battery() {
+    let (mut state, connections, mut rx) = fixture(Some(706), false);
+    let clients = ClientMap::new(1, &connections);
+    let now = SystemTime::now();
+    let before = hp(&state, 10);
+    let miss = packet(P_CL2FE_REQ_PC_ATTACK_NPCs, [0]);
+    let malformed = packet(P_CL2FE_REQ_PC_ATTACK_NPCs, [0, 10]);
+    assert!(pc_attack_npcs(malformed, &clients, &mut state, now).is_err());
+    pc_attack_npcs(miss.clone(), &clients, &mut state, now).unwrap();
+    assert!(pc_attack_npcs(miss.clone(), &clients, &mut state, now).is_err());
+    assert!(pc_attack_npcs(packet(P_CL2FE_REQ_PC_ATTACK_NPCs, [1, 10]), &clients, &mut state, now).is_err());
+    assert_eq!(hp(&state, 10), before);
+    assert_eq!(state.get_player(1).unwrap().get_weapon_boosts(), 1000);
+    assert_eq!(state.get_player(1).unwrap().melee_hits, 0);
+    assert!(packets(&mut rx).is_empty());
+    for weapon in [None, Some(781), Some(22)] {
+        let (mut state, connections, _rx) = fixture(weapon, false);
+        assert!(pc_attack_npcs(miss.clone(), &ClientMap::new(1, &connections), &mut state, now).is_err());
+        assert!(state.get_player(1).unwrap().last_weapon_attack.is_none());
+    }
+}
+
+#[test]
+fn rocket_damage_uses_launch_range_even_when_flight_time_exceeds_a_second() {
+    // Slam Cannon: 1200 reach, 1.4 s lifetime, validation radius 1930.
+    let (mut state, connections, _rx) = fixture(Some(781), false);
+    fire(&mut state, &connections, WeaponTargetMode::Rocket).unwrap();
+    let shot = state.get_player(1).unwrap().get_projectile(0).unwrap();
+    assert_eq!(shot.attack_range, 1200);
+    assert!(shot.travel_range > shot.attack_range);
+    for (distance, bonus) in [(0.0, 0.0), (600.0, 0.5), (1200.0, 1.0), (1300.0, 1.0)] {
+        let attack = projectile_attack(0, shot, distance);
+        assert_eq!(attack.weapon, Some(WeaponTargetMode::Rocket));
+        assert_eq!(attack.rocket_bonus, bonus);
+    }
+}
+
+#[test]
+fn shotgun_and_sword_hit_three_distinct_mobs_in_one_swing() {
+    for weapon in [564, 43] {
+        let (mut state, connections, mut rx) = fixture(Some(weapon), false);
+        let clients = ClientMap::new(1, &connections);
+        let now = SystemTime::now();
+        let before = hp(&state, 10);
+        let four = packet(P_CL2FE_REQ_PC_ATTACK_NPCs, [4, 10, 11, 12, 13]);
+        assert!(pc_attack_npcs(four, &clients, &mut state, now).is_err());
+        let duplicate = packet(P_CL2FE_REQ_PC_ATTACK_NPCs, [3, 10, 11, 10]);
+        assert!(pc_attack_npcs(duplicate, &clients, &mut state, now).is_err());
+        assert_eq!(state.get_player(1).unwrap().get_weapon_boosts(), 1000);
+        let three = packet(P_CL2FE_REQ_PC_ATTACK_NPCs, [3, 10, 11, 12]);
+        pc_attack_npcs(three, &clients, &mut state, now).unwrap();
+        assert_eq!(attack_results(&mut rx).len(), 3);
+        for id in 10..=12 {
+            assert!(hp(&state, id) < before, "weapon {weapon}, mob {id}");
+        }
+        assert_eq!(hp(&state, 13), before);
+    }
+}
+
+#[test]
+fn melee_counts_landed_swings_once_and_broadcasts_every_fourth_crit() {
+    let (mut state, connections, mut rx) = fixture(Some(720), false);
+    let clients = ClientMap::new(1, &connections);
+    let request = packet(P_CL2FE_REQ_PC_ATTACK_NPCs, [3, 10, 11, 12]);
+    let mut now = SystemTime::now();
+    for swing in 0..=8 {
+        for id in 10..=12 {
+            let npc = state.get_npc_mut(id).unwrap();
+            npc.invulnerable = swing == 0;
+            npc.reset();
+        }
+        pc_attack_npcs(request.clone(), &clients, &mut state, now).unwrap();
+        let hits = attack_results(&mut rx);
+        assert_eq!(hits.len(), 3);
+        for hit in hits {
+            assert_eq!(hit.iHitFlag as u32 & HF_BIT_CRITICAL != 0, swing == 4 || swing == 8);
+            assert_eq!(hit.iDamage > 0, swing != 0);
+        }
+        assert!(pc_attack_npcs(request.clone(), &clients, &mut state, now).is_err());
+        assert_eq!(state.get_player(1).unwrap().melee_hits, swing % 4);
+        now += Duration::from_secs(1);
+    }
+}
+
+#[test]
+fn grenade_breaks_armor_per_target_even_after_weapon_swap_and_refreshes_until_reset() {
+    let (mut state, connections, mut rx) = fixture(Some(22), false);
+    let clients = ClientMap::new(1, &connections);
+    for id in 10..=13 {
+        let npc = state.get_npc_mut(id).unwrap();
+        npc.ty = 1544;
+        npc.reset();
+    }
+    state.get_npc_mut(12).unwrap().invulnerable = true;
+    let launch = SystemTime::now();
+    fire_at(&mut state, &connections, WeaponTargetMode::Grenade, launch).unwrap();
+    let player = state.get_player_mut(1).unwrap();
+    player.set_item(ItemLocation::Equip, 0, Some(Item::new(ItemType::Hand, 720))).unwrap();
+    let request = hit(&state, &[(10, 0), (11, 0), (12, 0)], 0);
+    pc_projectile_hit(request, &clients, &mut state).unwrap();
+    let now = Instant::now();
+    for id in 10..=13 {
+        assert_eq!(state.get_npc(id).unwrap().armor_broken(now), id <= 11);
+    }
+    let swing = packet(P_CL2FE_REQ_PC_ATTACK_NPCs, [3, 10, 11, 13]);
+    pc_attack_npcs(swing, &clients, &mut state, launch + Duration::from_millis(1500)).unwrap();
+    let hits = attack_results(&mut rx);
+    assert_eq!(hits.len(), 3);
+    for hit in hits {
+        assert_eq!(hit.iHitFlag as u32 & HF_BIT_CRITICAL != 0, hit.iID <= 11);
+    }
+
+    let npc = state.get_npc_mut(10).unwrap();
+    assert!(!npc.armor_broken(now + Duration::from_secs(5)));
+    npc.break_armor(now + Duration::from_secs(4));
+    assert!(npc.armor_broken(now + Duration::from_secs(8)));
+    assert!(!npc.armor_broken(now + Duration::from_secs(9)));
+    npc.reset();
+    assert!(!npc.armor_broken(now + Duration::from_secs(4)));
+}
+
 #[test] fn accepted_weapon_table_covers_every_family_and_native_flight_units(){
     tdata_init().unwrap();let mut counts=Vec::new();
     for mode in [WeaponTargetMode::Melee,WeaponTargetMode::Pistol,WeaponTargetMode::Shotgun,WeaponTargetMode::Sniper,WeaponTargetMode::Rocket,WeaponTargetMode::Grenade] {
         let weapons=ids(mode);counts.push(weapons.len());
         for id in weapons {let s=tdata_get().get_item_stats(id,ItemType::Hand).unwrap();assert!(s.attack_range>0&&s.target_count>0&&s.attack_delay>Duration::ZERO,"{id}");
+            if matches!(mode, WeaponTargetMode::Rocket | WeaponTargetMode::Grenade) {
+                assert_eq!(s.attack_delay, Duration::from_millis(1500), "weapon {id}");
+            }
             if matches!(mode,WeaponTargetMode::Rocket|WeaponTargetMode::Grenade){let duration=s.projectile_time.unwrap();assert!(duration>=Duration::from_secs(1)&&duration<=Duration::from_millis(2500),"native duration is tenths of seconds, weapon {id}");if mode==WeaponTargetMode::Grenade{assert_eq!(duration,Duration::from_millis(2500));}assert!(s.effect_area>0);}}
     }assert_eq!(counts,[202,178,226,73,74,53]);
 }

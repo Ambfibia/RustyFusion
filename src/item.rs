@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     defines::*,
-    entity::RewardData,
+    entity::{Combatant, Player, RewardData},
     enums::{ItemType, RewardCategory, RewardType, WeaponTargetMode},
     error::{FFError, FFResult, Severity},
     net::packet::*,
@@ -46,6 +46,71 @@ impl Item {
 
     pub fn set_expiry_time(&mut self, time: SystemTime) {
         self.expiry_time = Some(time);
+    }
+
+    fn appearance_stats(&self) -> FFResult<&ItemStats> {
+        tdata_get().get_item_stats(self.appearance_id.unwrap_or(self.id), self.ty)
+    }
+
+    pub(crate) fn can_equip_combined(&self, player: &Player) -> FFResult<bool> {
+        if self.appearance_id.is_none() {
+            return Ok(true);
+        }
+
+        // The original style determines who can wear the model. The stat
+        // donor's level applies even if the model is a starter item.
+        let style = self.appearance_stats()?;
+        let gender = player.style.unwrap_or_default().gender;
+        Ok(player.get_level() >= self.get_stats()?.required_level
+            && !style.gender.is_some_and(|sex| sex > 0 && sex != gender)
+            && !style.mentor.is_some_and(|id| id > 0 && id != player.get_guide() as i16))
+    }
+
+    /// Retrobution prices the original appearance, even when the style item has
+    /// already been combined. The donor contributes its current stats instead.
+    pub(crate) fn crocpot_recipe(&self, donor: &Item, gender: i8) -> FFResult<(u32, f32)> {
+        let invalid = |reason: &str| FFError::build(Severity::Warning, format!("Croc Pot: {reason}"));
+        if self.ty != donor.ty
+            || !matches!(
+                self.ty,
+                ItemType::Hand | ItemType::UpperBody | ItemType::LowerBody | ItemType::Foot
+            )
+        {
+            return Err(invalid("expected two items of the same weapon or armor category"));
+        }
+
+        let style = self.appearance_stats()?;
+        let stats = donor.get_stats()?;
+        if style.gender.is_some_and(|sex| sex > 0 && sex != gender) {
+            return Err(invalid("appearance is restricted to the other gender"));
+        }
+        if stats.cash_item
+            || stats.mentor.is_some_and(|id| id > 0)
+            || donor.appearance_id.is_some() && donor.appearance_stats()?.mentor.is_some_and(|id| id > 0)
+        {
+            return Err(invalid("mentor or cash item cannot supply stats"));
+        }
+        if self.ty == ItemType::Hand
+            && (style.target_mode.is_none() || style.target_mode != stats.target_mode)
+        {
+            return Err(invalid("weapon target modes do not match"));
+        }
+
+        let (Some(style_grade), Some(stats_grade)) = (style.rarity, stats.rarity) else {
+            return Err(invalid("missing item rarity"));
+        };
+        let level_gap = (style.required_level - stats.required_level).abs();
+        let recipe = tdata_get().get_crocpot_data(level_gap)?;
+        let multiplier = recipe
+            .rarity_diff_multipliers
+            .get(style_grade.abs_diff(stats_grade) as usize)
+            .ok_or_else(|| invalid("unsupported rarity gap"))?;
+        let cost = style
+            .buy_price
+            .checked_mul(recipe.price_multiplier_looks)
+            .and_then(|a| a.checked_add(stats.buy_price.checked_mul(recipe.price_multiplier_stats)?))
+            .ok_or_else(|| invalid("price overflow"))?;
+        Ok((cost, recipe.base_chance * multiplier))
     }
 
     /// Croc Pot changes the appearance owner's stats, retaining its existing look
@@ -98,6 +163,12 @@ impl Item {
         }
 
         let max_stack_size = to_stack.get_stats()?.max_stack_size;
+        // A combined item's zero quantity is the low word of iOpt. It is still
+        // one piece of equipment and must swap intact, even with the same ID.
+        if max_stack_size <= 1 {
+            std::mem::swap(from, to);
+            return Ok(());
+        }
         let num_to_move = min(
             max_stack_size.saturating_sub(to_stack.quantity),
             from_stack.quantity,
@@ -163,6 +234,7 @@ pub struct ItemStats {
     pub max_stack_size: u16,
     pub required_level: i16,
     pub mentor: Option<i16>,
+    pub cash_item: bool,
     pub general_kind: Option<i32>,
     pub linked_skill: Option<i16>,
     pub stimpack_attribute: Option<i32>,
@@ -191,6 +263,18 @@ pub struct VendorItem {
     pub native: Option<crate::tabledata_contracts::economy::EconomyItem>,
 }
 
+/// The 0104 shop lists a duration in seconds. Inventory uses an absolute expiry.
+pub(crate) fn vehicle_rental_duration() -> FFResult<Duration> {
+    crate::config::config_get()
+        .shard
+        .vehicle_duration
+        .get()
+        .checked_mul(60)
+        .filter(|&secs| secs <= i32::MAX as u64)
+        .map(Duration::from_secs)
+        .ok_or_else(|| FFError::build(Severity::Warning, "Vehicle rental duration exceeds 0104 limits".into()))
+}
+
 pub struct VendorData {
     vendor_id: i32,
     items: Vec<VendorItem>,
@@ -207,6 +291,10 @@ impl VendorData {
         self.items.push(item);
     }
 
+    pub(crate) fn retain_available_crates(&mut self, available: impl Fn(i16) -> bool) {
+        self.items.retain(|item| item.ty != ItemType::Chest || available(item.id));
+    }
+
     pub fn with_vendor_id(&self, vendor_id: i32) -> Self {
         Self {
             vendor_id,
@@ -219,8 +307,7 @@ impl VendorData {
     }
     pub fn as_arr_for(&self, player:Option<&crate::entity::Player>) -> FFResult<[sItemVendor; SIZEOF_VENDOR_TABLE_SLOT as usize]> {
         let mut vendor_item_structs = Vec::new();
-        // The 0104 reply has 20 slots. OpenFusion sends the first 20 listings
-        // even when the source guide catalog contains more rows.
+        // Hidden conditional rows must not consume slots in the wire catalog.
         for item in self.items.iter().filter(|i|i.native.as_ref().is_none_or(|r|r.visible_unavailable||player.is_none_or(|p|crate::economy::allows(&r.conditions,p)))).take(SIZEOF_VENDOR_TABLE_SLOT as usize) {
             vendor_item_structs.push(sItemVendor {
                 iVendorID: self.vendor_id,
@@ -229,7 +316,11 @@ impl VendorData {
                     iType: item.ty as i16,
                     iID: item.id,
                     iOpt: 1,
-                    iTimeLimit: 0,
+                    iTimeLimit: if item.ty == ItemType::Vehicle {
+                        vehicle_rental_duration()?.as_secs() as i32
+                    } else {
+                        0
+                    },
                 },
                 iSortNum: item.sort_number,
             });
@@ -253,7 +344,7 @@ impl VendorData {
     }
     pub fn price_for(&self,item_id:i16,item_type:ItemType,player:&crate::entity::Player)->FFResult<u32>{
         // Match the visible page sent by as_arr_for: hidden conditional rows do not
-        // consume one of its 20 slots, so a later visible row must remain purchasable.
+        // consume one of its slots, so a later visible row must remain purchasable.
         let item=self.items.iter().filter(|i|i.native.as_ref().is_none_or(|r|r.visible_unavailable||crate::economy::allows(&r.conditions,player)))
             .take(SIZEOF_VENDOR_TABLE_SLOT as usize).find(|i|i.id==item_id&&i.ty==item_type)
             .ok_or_else(||FFError::build(Severity::Warning,"Vendor does not sell this item".into()))?;
@@ -308,6 +399,30 @@ impl Reward {
 
 #[cfg(test)] mod crocpot_tests {
     use super::*;
+
+    #[test]
+    fn recipe_uses_the_visible_style_and_actual_donor_stats() {
+        crate::tabledata::tdata_init().unwrap();
+        let shirt = |id| Item::new(ItemType::UpperBody, id);
+        let weapon = |id| Item::new(ItemType::Hand, id);
+        let basic = shirt(67);
+        let upgraded = basic.combine_stats(&shirt(68));
+        assert_eq!(upgraded.crocpot_recipe(&basic, 1).unwrap(), (948, 0.95));
+        let (cost, chance) = basic.crocpot_recipe(&upgraded, 1).unwrap();
+        assert_eq!(cost, 2463);
+        assert!((chance - 0.956 * 0.0661157).abs() < 1e-6);
+
+        // A sex restriction belongs to the visible style, not to the stat donor.
+        let girls = shirt(107).combine_stats(&basic);
+        assert!(girls.crocpot_recipe(&basic, 1).is_err());
+        assert!(girls.crocpot_recipe(&basic, 2).is_ok());
+        assert!(basic.crocpot_recipe(&shirt(107), 1).is_ok());
+        assert!(shirt(45).crocpot_recipe(&basic, 1).is_ok()); // mentor style
+        let thrown = weapon(1).combine_stats(&weapon(38));
+        assert!(thrown.crocpot_recipe(&weapon(38), 1).is_err());
+        assert!(thrown.crocpot_recipe(&weapon(3), 1).is_ok());
+    }
+
     #[test] fn combining_retains_original_look_and_expiry_and_matches_openfusion_wire_item(){
         let mut looks=Item::new(ItemType::Hand,10);let mut stats=Item::new(ItemType::Hand,20);
         looks.expiry_time=Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100));

@@ -141,8 +141,9 @@ impl EconomyCatalog {
             if v.id <= 0 || !vendors.insert(v.id) || v.icon < 0 {
                 return Err("Invalid or duplicate vendor ID".into());
             }
-            if v.items.len() > 20 {
-                return Err("The 0104 vendor catalog supports 20 listings".into());
+            let capacity = crate::defines::SIZEOF_VENDOR_TABLE_SLOT as usize;
+            if v.items.len() > capacity {
+                return Err(format!("The 0104 vendor catalog supports {capacity} listings"));
             }
             validate_items(&v.items, true)?;
         }

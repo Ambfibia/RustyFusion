@@ -442,6 +442,88 @@ fn combat_ally_and_ai_less_patrol_mob_remain_combatants() {
     assert!(patrol_mob.as_combatant().is_some());
 }
 
+fn start_delivery(state: &mut ShardServerState, escort_id: i32) {
+    let pos = Position { x: BASE.x + 50, ..BASE };
+    let escort = NPC::new(escort_id, 2567, pos, 0, InstanceID::default()).unwrap();
+    let chunk = escort.get_chunk_coords();
+    let key = state.entity_map.track(Box::new(escort), TickMode::Never);
+    state.entity_map.update(key, Some(chunk), false);
+    let mut task: crate::mission::Task = tdata_get().get_task_definition(5209).unwrap().into();
+    task.escort_npc_id = Some(escort_id);
+    let player = state.get_player_mut(PC_ID).unwrap();
+    assert!(player.mission_journal.start_editor_task(task, 36).unwrap());
+    crate::escort::start(state, escort_id, PC_ID, 5209);
+}
+
+#[test]
+fn mob_attacks_visible_escort_and_drops_the_released_civilian() {
+    let mob_id = 2_000_000_951;
+    let escort_id = mob_id + 1;
+    // Keep the owner outside the mob's sight range.
+    let (mut state, mut rx) = fixture(mob_id, ROAMING_MOB, 600);
+    start_delivery(&mut state, escort_id);
+    let owner = state.get_player_mut(PC_ID).unwrap();
+    owner.user_view = true;
+    owner.npc_visibility.insert(mob_id, false);
+    tick(&mut state, mob_id);
+    assert_eq!(state.get_npc(mob_id).unwrap().target_id, None);
+
+    state.get_player_mut(PC_ID).unwrap().npc_visibility.remove(&mob_id);
+    for _ in 0..5 {
+        tick(&mut state, mob_id);
+    }
+    let escort = state.get_npc(escort_id).unwrap();
+    assert_eq!(state.get_npc(mob_id).unwrap().target_id, Some(EntityID::NPC(escort_id)));
+    assert_eq!(escort.last_attacked_by, Some(EntityID::NPC(mob_id)));
+    let packets = drain(&mut rx);
+    let mut reader = PacketReader::new(only(&packets, P_FE2CL_NPC_ATTACK_CHARs)[0]);
+    let header = reader.get_struct::<sP_FE2CL_NPC_ATTACK_CHARs>().unwrap();
+    assert_eq!({ header.iNPC_ID }, mob_id);
+    let hit = reader.get_struct::<sAttackResult>().unwrap();
+    assert_eq!({ hit.eCT }, CharType::NPC as i32);
+    assert_eq!({ hit.iID }, escort_id);
+    assert_eq!({ hit.iHP }, escort.get_hp());
+    assert!(hit.iDamage > 0);
+
+    crate::escort::release(&mut state, escort_id, true);
+    for _ in 0..32 {
+        tick(&mut state, mob_id);
+    }
+    assert_ne!(state.get_npc(mob_id).unwrap().target_id, Some(EntityID::NPC(escort_id)));
+    assert!(only(&drain(&mut rx), P_FE2CL_NPC_ATTACK_CHARs).is_empty());
+}
+
+#[test]
+fn escort_finisher_credits_owner_even_if_released_before_mob_death_tick() {
+    let mob_id = 2_000_000_953;
+    let escort_id = mob_id + 1;
+    let (mut state, mut rx) = fixture(mob_id, 344, 200);
+    start_delivery(&mut state, escort_id);
+    let attack = |state: &mut ShardServerState| {
+        skills::do_basic_attack(
+            EntityID::NPC(escort_id),
+            &[EntityID::NPC(mob_id)],
+            false,
+            skills::AttackContext::default(),
+            state,
+        ).unwrap();
+    };
+    attack(&mut state);
+    let mob = state.get_npc_mut(mob_id).unwrap();
+    assert_eq!(mob.target_id, Some(EntityID::NPC(escort_id)));
+    // Unarmed level 36 gives 80 / 3 power against 650 defense, floor 12.
+    assert!((9..=14).contains(&(mob.get_max_hp() - mob.get_hp())));
+    mob.take_damage(mob.get_hp() - 1, None);
+    attack(&mut state);
+    assert!(state.get_npc(mob_id).unwrap().is_dead());
+    crate::escort::release(&mut state, escort_id, false);
+    assert!(state.get_player(PC_ID).unwrap().group_id.is_none());
+    tick(&mut state, mob_id);
+    let tasks = state.get_player(PC_ID).unwrap().mission_journal.get_current_tasks();
+    assert_eq!(tasks[0].remaining_enemy_defeats[&344], 0);
+    assert_eq!(only(&drain(&mut rx), P_FE2CL_REP_PC_KILL_QUEST_NPCs_SUCC).len(), 1);
+}
+
 #[test]
 fn idle_mob_roams_inside_its_idle_box() {
     let npc_id = 2_000_000_901;

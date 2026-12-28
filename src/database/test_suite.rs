@@ -14,6 +14,7 @@ macro_rules! for_each_db_test {
         $macro!(test_account_crud);
         $macro!(test_player_init_load);
         $macro!(test_player_save_reload);
+        $macro!(test_other_past_player);
         $macro!(test_save_players_batch);
         $macro!(test_equipment_reload);
         $macro!(test_player_appearance);
@@ -175,6 +176,25 @@ pub async fn test_player_save_reload<D: DbImpl>(db: &Database<D>) {
     assert!(reloaded.is_future_done());
     let roster = db.load_players(acc.id).await.unwrap();
     assert!(roster[0].is_future_done());
+}
+
+pub async fn test_other_past_player<D: DbImpl>(db: &Database<D>) {
+    let owner = db.create_account("owner", "h").await.unwrap().id;
+    let other = db.create_account("other", "h").await.unwrap().id;
+    db.init_player(owner, &make_player(2010, 1)).await.unwrap();
+    db.init_player(other, &make_player(2011, 1)).await.unwrap();
+    let mut veteran = make_player(2012, 2);
+    db.init_player(owner, &veteran).await.unwrap();
+    assert!(!db.has_other_past_player(owner, 2010).await.unwrap());
+
+    veteran.set_future_done();
+    db.save_player(&veteran).await.unwrap();
+    assert!(db.has_other_past_player(owner, 2010).await.unwrap());
+    assert!(!db.has_other_past_player(owner, 2012).await.unwrap());
+    assert!(!db.has_other_past_player(other, 2011).await.unwrap());
+
+    db.delete_player(2012).await.unwrap();
+    assert!(!db.has_other_past_player(owner, 2010).await.unwrap());
 }
 
 /// Post-ITEM_MOVE slot contents (equip, inventory, bank) survive a reload

@@ -11,7 +11,7 @@ use crate::{
     entity::{Combatant, Entity as _, EntityID},
     enums::{
         BuffID, BuffType, CharType, CombatStyle, SkillTargetType, SkillType, TargetType,
-        TimeBuffUpdate,
+        TimeBuffUpdate, WeaponTargetMode,
     },
     error::*,
     net::packet::{PacketID::*, *},
@@ -189,7 +189,7 @@ pub enum BuffEffect {
     Infection { target: EntityID },
     HealEntity {
         target: EntityID,
-        amount: i32,
+        permille_max_hp: i32,
     },
     DamageEntity {
         target: EntityID,
@@ -209,7 +209,7 @@ pub enum BuffEffect {
 pub struct BuffInstance {
     ty: BuffType,
     value: i32,
-    _sub_value: Option<i32>,
+    sub_value: Option<i32>,
     _special_value: Option<i32>,
     onset: Instant,
     expires: Option<Instant>,
@@ -219,7 +219,8 @@ pub struct BuffInstance {
 /// How often a buff that does something over time (rather than just setting a
 /// condition flag) actually does it.
 const BUFF_EFFECT_INTERVAL: Duration = Duration::from_secs(2);
-/// Fraction (in percent of max HP) Bounding Ball drains per effect interval.
+/// OpenFusion counts two 200 ms mob combat ticks per Drain proc.
+const BOUNDING_BALL_INTERVAL: Duration = Duration::from_millis(400);
 const BOUNDING_BALL_DRAIN_PERCENT: i32 = 2;
 impl BuffInstance {
     pub fn new(
@@ -229,14 +230,15 @@ impl BuffInstance {
         special_value: Option<i32>,
         duration: Option<Duration>,
     ) -> Self {
-        let expires = duration.map(|d| Instant::now() + d);
+        let onset = Instant::now();
+        let expires = duration.map(|d| onset + d);
         Self {
             ty,
             value,
-            _sub_value: sub_value,
+            sub_value,
             _special_value: special_value,
             expires,
-            onset: Instant::now(),
+            onset,
             source: None,
             passive_aura: false,
         }
@@ -323,7 +325,7 @@ impl BuffStack {
             }
 
             self.on_stack_tick(buff_id, target);
-            self.tick_effects(buff_id, target, effects);
+            self.tick_effects(buff_id, target, effects, Instant::now());
         }
 
         if self.buffs.is_empty() {
@@ -333,28 +335,51 @@ impl BuffStack {
         }
     }
 
-    /// Applies whatever this buff does over time, at most once per
-    /// [`BUFF_EFFECT_INTERVAL`]. Most buffs are purely a condition flag that
-    /// the client acts on, so they do nothing here.
-    fn tick_effects(&mut self, buff_id: BuffID, target: EntityID, effects: &mut Vec<BuffEffect>) {
+    fn tick_effects(
+        &mut self,
+        buff_id: BuffID,
+        target: EntityID,
+        effects: &mut Vec<BuffEffect>,
+        now: Instant,
+    ) {
+        let mut interval = BUFF_EFFECT_INTERVAL;
         let effect = match buff_id {
+            BuffID::Heal => {
+                // E.G.G. healing uses the same per-thousand HP units as
+                // HealHP. Use the authored repeat in tenths of a second.
+                let Some(egg) = self.buffs.iter()
+                    .filter(|buff| buff.ty == BuffType::Shiny)
+                    .max_by_key(|buff| buff.value)
+                else { return; };
+                if let Some(ticks) = egg.sub_value.filter(|ticks| *ticks > 0) {
+                    interval = Duration::from_millis(ticks as u64 * 100);
+                }
+                BuffEffect::HealEntity { target, permille_max_hp: egg.value }
+            }
             BuffID::Infection => BuffEffect::Infection { target },
-            BuffID::BoundingBall => BuffEffect::DrainEntity {
-                target,
-                source: self.get_last_source(),
-                percent_max_hp: BOUNDING_BALL_DRAIN_PERCENT,
-            },
+            BuffID::BoundingBall => {
+                interval = BOUNDING_BALL_INTERVAL;
+                BuffEffect::DrainEntity {
+                    target,
+                    source: self.get_last_source(),
+                    percent_max_hp: BOUNDING_BALL_DRAIN_PERCENT,
+                }
+            }
             _ => return,
         };
 
-        let now = Instant::now();
-        if self
-            .last_effect
-            .is_some_and(|last| now.duration_since(last) < BUFF_EFFECT_INTERVAL)
-        {
-            return;
+        let mut scheduled = now;
+        if let Some(last) = self.last_effect {
+            if now < last + interval {
+                return;
+            }
+            // The shard ticks at 8 Hz. Keeping Drain's deadline prevents each
+            // 400 ms interval rounding up to 500 ms. Skip missed procs on stalls.
+            if buff_id == BuffID::BoundingBall && now < last + interval * 2 {
+                scheduled = last + interval;
+            }
         }
-        self.last_effect = Some(now);
+        self.last_effect = Some(scheduled);
         effects.push(effect);
     }
 
@@ -517,20 +542,6 @@ impl BuffContainer {
         }
     }
 
-    /// Forces every stack of a buff to expire after `duration` from now.
-    /// E.G.G.s carry their own duration, which overrides the skill table's.
-    pub fn set_buff_duration(&mut self, buff_id: BuffID, duration: Duration) -> bool {
-        let Some(stack) = self.buff_stacks.get_mut(&buff_id) else {
-            return false;
-        };
-        let expires = Instant::now() + duration;
-        for buff in &mut stack.buffs {
-            buff.expires = Some(expires);
-        }
-        stack.changed = true;
-        true
-    }
-
     pub fn get_buff_value(&self, buff_id: BuffID) -> Option<i32> {
         self.buff_stacks
             .get(&buff_id)
@@ -595,18 +606,43 @@ pub fn refresh_group_auras(state: &mut ShardServerState) {
     }
 }
 
+#[derive(Clone, Copy)]
 struct BasicAttack {
     power: i32,
     crit_chance: Option<f32>,
+    crit_multiplier: i32,
+    rocket_bonus: f64,
     attack_style: Option<CombatStyle>,
     charged: bool,
 }
 
-/// Optional tweaks to a basic attack. A plain melee/gun swing uses the
-/// default; rockets and grenades use it to carry their own damage numbers and
-/// to make the client render an explosion instead of a swing.
+impl BasicAttack {
+    fn for_weapon(mut self, mode: Option<WeaponTargetMode>, fourth_melee: bool, broken: bool) -> Self {
+        const RIFLE_CRIT_CHANCE: f32 = 0.10;
+        match mode {
+            Some(WeaponTargetMode::Melee) if fourth_melee => {
+                self.crit_chance = Some(1.0);
+                self.crit_multiplier = 3;
+            }
+            Some(WeaponTargetMode::Melee | WeaponTargetMode::Pistol |
+                WeaponTargetMode::Shotgun | WeaponTargetMode::Sniper) if broken => {
+                self.crit_chance = Some(1.0);
+            }
+            Some(WeaponTargetMode::Melee) => self.crit_chance = None,
+            Some(WeaponTargetMode::Sniper) => self.crit_chance = Some(RIFLE_CRIT_CHANCE),
+            _ => {}
+        }
+        self
+    }
+}
+
+/// NPC attacks use the default. Player attacks carry the weapon family and
+/// projectiles preserve their original power and effect until detonation.
 #[derive(Default, Clone, Copy)]
 pub struct AttackContext {
+    pub weapon: Option<WeaponTargetMode>,
+    /// Extra fraction of final damage, capped at one at the weapon's full range.
+    pub rocket_bonus: f64,
     /// Overrides the attacker's own (single-target, multi-target) power.
     pub power: Option<(i32, i32)>,
     /// Bullet slot and descriptor, when this attack is a projectile detonating.
@@ -634,10 +670,12 @@ struct SkillCast {
     caster: CasterInfo,
 }
 
-/// A skill effect that lands back on the caster rather than the target.
+/// Update spatial interest after releasing the skill target's mutable borrow.
 #[derive(Debug)]
-enum CasterEffect {
-    Warp(InstanceID, Position),
+struct RecallWarp {
+    player_id: i32,
+    instance_id: InstanceID,
+    position: Position,
 }
 
 pub fn do_basic_attack(
@@ -649,8 +687,10 @@ pub fn do_basic_attack(
 ) -> FFResult<()> {
     const CRIT_CHANCE: f32 = 0.05;
 
+    let mut fourth_melee = false;
     if let EntityID::Player(pc_id) = attacker_id {
         let player = state.get_player_mut(pc_id)?;
+        fourth_melee = ctx.weapon == Some(WeaponTargetMode::Melee) && player.melee_hits == 3;
         if let Some(eid) = target_ids.first() {
             // last_attacked_by is used by scripts as an indicator
             // of who the player is in combat with
@@ -672,30 +712,56 @@ pub fn do_basic_attack(
     let basic_attack = BasicAttack {
         power,
         crit_chance: Some(CRIT_CHANCE),
+        crit_multiplier: 2,
+        rocket_bonus: ctx.rocket_bonus,
         attack_style: attacker.get_style(),
         charged,
     };
     // OpenFusion pcAttackChars applies the GM player-versus-player formula
     // without Nano RPS or the NPC level difficulty term.
     let pc_vs_player_attack = BasicAttack {
-        power, crit_chance: Some(CRIT_CHANCE), attack_style: None, charged,
+        attack_style: None, ..basic_attack
     };
     // OpenFusion Combat::npcAttackPc: a mob hits a player with its table power
     // alone, no weapon boost, no nano-style RPS and no difficulty term. A flat
     // power bonus overwhelms low-level players (level-2 power 198 became 648).
-    let npc_vs_player_attack = match attacker_id {
-        EntityID::NPC(npc_id) => Some(BasicAttack {
-            power: state.get_npc(npc_id)?.get_table_power(),
-            crit_chance: Some(CRIT_CHANCE),
+    let npc_attacker = match attacker_id {
+        EntityID::NPC(npc_id) => Some(state.get_npc(npc_id)?),
+        _ => None,
+    };
+    let npc_vs_player_attack = npc_attacker.map(|npc| BasicAttack {
+        power: npc.get_table_power(),
+        attack_style: None,
+        charged: false,
+        ..basic_attack
+    });
+    // OpenFusion Combat::escortAttackNpc scales support damage to the owner's
+    // single-target power. Several delivery NPCs have no table power at all.
+    let escort_owner = npc_attacker
+        .and_then(|npc| npc.mission_escort.as_ref())
+        .filter(|escort| escort.follows)
+        .map(|escort| escort.player_id);
+    let escort_attack = if let Some(owner) = escort_owner {
+        Some(BasicAttack {
+            power: (state.get_player(owner)?.get_single_power() / 3).max(1),
+            crit_chance: None,
             attack_style: None,
             charged: false,
-        }),
-        _ => None,
+            ..basic_attack
+        })
+    } else {
+        None
     };
 
     let mut pc_attack_results = Vec::new();
     let mut npc_attack_results = Vec::new();
+    let now = Instant::now();
     for target_id in target_ids {
+        let broken = match target_id {
+            EntityID::NPC(id) if ctx.weapon.is_some() && ctx.projectile.is_none() =>
+                state.get_npc(*id).is_ok_and(|npc| npc.armor_broken(now)),
+            _ => false,
+        };
         let target = match state.get_combatant_mut(*target_id) {
             Ok(target) => target,
             Err(e) => {
@@ -713,18 +779,39 @@ pub fn do_basic_attack(
             );
             continue;
         }
-        let result = match (&npc_vs_player_attack, target_id) {
-            (Some(attack), EntityID::Player(_)) => {
-                handle_basic_attack(attacker_id, target, attack, Some(0))
-            }
-            (_, EntityID::Player(_)) if ctx.char_targets =>
-                handle_basic_attack(attacker_id, target, &pc_vs_player_attack, Some(0)),
-            _ => handle_basic_attack(attacker_id, target, &basic_attack, None),
+        let (attack, difficulty) = match (npc_vs_player_attack, escort_attack, target_id) {
+            (Some(attack), _, EntityID::Player(_)) => (attack, Some(0)),
+            (_, Some(attack), EntityID::NPC(_)) => (attack, Some(0)),
+            (_, _, EntityID::Player(_)) if ctx.char_targets => (pc_vs_player_attack, Some(0)),
+            _ => (basic_attack, None),
         };
+        let attack = attack.for_weapon(ctx.weapon, fourth_melee, broken);
+        let result = handle_basic_attack(attacker_id, target, &attack, difficulty);
         match target_id {
             EntityID::Player(_) => pc_attack_results.push(result),
-            EntityID::NPC(_) => npc_attack_results.push(result),
+            EntityID::NPC(id) => {
+                // Keep the escort as the live aggro target and packet attacker.
+                // Freeze kill credit before the escort can leave its group or
+                // change owners between this hit and Lua's begin_death.
+                if result.iHP == 0 {
+                    if let Some(owner) = escort_owner {
+                        state.get_npc_mut(*id)?.last_attacked_by = Some(EntityID::Player(owner));
+                    }
+                }
+                if ctx.weapon == Some(WeaponTargetMode::Grenade) && result.iDamage > 0 && result.iHP > 0 {
+                    state.get_npc_mut(*id)?.break_armor(now);
+                }
+                npc_attack_results.push(result);
+            }
             _ => unreachable!(),
+        }
+    }
+
+    // One connected swing advances the combo once, even if it hit three targets.
+    if let (EntityID::Player(id), Some(WeaponTargetMode::Melee)) = (attacker_id, ctx.weapon) {
+        if pc_attack_results.iter().chain(&npc_attack_results).any(|hit| hit.iDamage > 0) {
+            let player = state.get_player_mut(id)?;
+            player.melee_hits = (player.melee_hits + 1) % 4;
         }
     }
 
@@ -945,7 +1032,7 @@ pub fn do_skill(
     };
 
     let mut skill_results = Vec::new();
-    let mut caster_effects = Vec::new();
+    let mut warps = Vec::new();
     for target_id in target_ids {
         let target = match state.get_combatant_mut(*target_id) {
             Ok(target) => target,
@@ -970,40 +1057,35 @@ pub fn do_skill(
         }
 
         match handle_skill_cast(target, &skill_cast) {
-            Ok((skill_result, caster_effect)) => {
+            Ok((skill_result, warp)) => {
                 if let Some(skill_result) = skill_result {
                     skill_results.push(skill_result);
                 }
-                if let Some(caster_effect) = caster_effect {
-                    caster_effects.push(caster_effect);
+                if let Some(warp) = warp {
+                    warps.push(warp);
                 }
             }
             Err(e) => log_error(e),
         }
     }
 
-    // effects that land back on the caster, applied once the target loop is
-    // done so we never need two mutable borrows at once
-    for effect in caster_effects {
-        match effect {
-            CasterEffect::Warp(instance_id, pos) => {
-                if let EntityID::Player(pc_id) = caster_id {
-                    if let Ok(player) = state.get_player_mut(pc_id) {
-                        player.set_position(pos);
-                        player.set_instance_id(instance_id);
-                        let chunk = player.get_chunk_coords();
-                        let client = player.get_client();
-                        state.entity_map.update(caster_id, Some(chunk), true);
-                        if let Some(client) = client {
-                            let pkt = sP_FE2CL_REP_PC_GOTO_SUCC {
-                                iX: pos.x,
-                                iY: pos.y,
-                                iZ: pos.z,
-                            };
-                            client.send_packet(P_FE2CL_REP_PC_GOTO_SUCC, &pkt);
-                        }
-                    }
-                }
+    for warp in warps {
+        let player = state.get_player_mut(warp.player_id)?;
+        let pos = warp.position;
+        player.set_position(pos);
+        player.set_instance_id(warp.instance_id);
+        let chunk = player.get_chunk_coords();
+        let client = player.get_client();
+        let id = EntityID::Player(warp.player_id);
+        state.entity_map.update(id, Some(chunk), true);
+        // Other members receive their Move trailer in the group broadcast.
+        if id == caster_id {
+            if let Some(client) = client {
+                client.send_packet(P_FE2CL_REP_PC_GOTO_SUCC, &sP_FE2CL_REP_PC_GOTO_SUCC {
+                    iX: pos.x,
+                    iY: pos.y,
+                    iZ: pos.z,
+                });
             }
         }
     }
@@ -1065,8 +1147,7 @@ impl DamageRolls {
     }
 }
 
-/// OpenFusion `getDamage`, 1:1. `difficulty` is the level term that eats into
-/// damage when defense outweighs power.
+/// OpenFusion base damage with player weapon bonuses applied after defense.
 fn calculate_damage(
     attack: &BasicAttack,
     defense: i32,
@@ -1076,6 +1157,8 @@ fn calculate_damage(
 ) -> (i32, bool) {
     let BasicAttack {
         power: attack,
+        crit_multiplier,
+        rocket_bonus,
         attack_style,
         charged,
         ..
@@ -1110,9 +1193,12 @@ fn calculate_damage(
         damage = damage * 5 / 4;
     }
 
-    // crit
+    // Scale damage after defense and the level floor, not the attack stat.
+    if *rocket_bonus > 0.0 {
+        damage += (f64::from(damage) * rocket_bonus) as i32;
+    }
     if rolls.crit {
-        damage *= 2;
+        damage *= crit_multiplier;
     }
 
     (damage, rolls.crit)
@@ -1154,7 +1240,7 @@ fn handle_basic_attack(
 fn handle_skill_cast(
     to: &mut dyn Combatant,
     cast: &SkillCast,
-) -> FFResult<(Option<SkillResult>, Option<CasterEffect>)> {
+) -> FFResult<(Option<SkillResult>, Option<RecallWarp>)> {
     if cast.skill.passive {
         return Err(FFError::build(
             Severity::Warning,
@@ -1172,18 +1258,18 @@ fn handle_skill_cast(
     let target_ct = to.get_char_type() as i32;
 
     let result = match cast.skill.skill_type {
-        // Straight damage. The scaling factor is taken from OpenFusion so that
-        // nano damage lands in the same ballpark on both servers.
+        // Abilities::handleSkillDamage scales in double precision before
+        // truncating. Using f32 changes several real Nano hits by one HP.
         SkillType::Damage
         | SkillType::CorruptionAttack
         | SkillType::CorruptionAttackWin
         | SkillType::CorruptionAttackLose => {
             let scaling = if cast.caster.char_type == CharType::Player {
-                cast.caster.max_hp.max(to.get_max_hp()) as f32 / 1000.0
+                f64::from(cast.caster.max_hp.max(to.get_max_hp())) / 1000.0
             } else {
-                cast.caster.max_hp as f32 / 1500.0
+                f64::from(cast.caster.max_hp) / 1500.0
             };
-            let damage = (value_a as f32 * scaling) as i32;
+            let damage = (f64::from(value_a) * scaling) as i32;
             let dealt = to.take_damage(damage, Some(from));
 
             (
@@ -1199,7 +1285,8 @@ fn handle_skill_cast(
         }
 
         SkillType::HealHP | SkillType::ReturnHomeHeal => {
-            let heal = (value_a as f32 * to.get_max_hp() as f32 / 1000.0) as i32;
+            let scaling = f64::from(to.get_max_hp()) / 1000.0;
+            let heal = (f64::from(value_a) * scaling) as i32;
             let healed = to.heal(heal);
 
             (
@@ -1302,23 +1389,18 @@ fn handle_skill_cast(
                 return Ok((None, None));
             };
 
-            if to.get_id() == from {
-                // the client expects no trailing struct for the caster;
-                // we warp them directly instead
-                return Ok((None, Some(CasterEffect::Warp(instance_id, pos))));
-            }
-
-            (
-                Some(SkillResult::Move(sSkillResult_Move {
-                    eCT: target_ct,
-                    iID: target_id,
-                    iMapNum: instance_id.map_num as i32,
-                    iMoveX: pos.x,
-                    iMoveY: pos.y,
-                    iMoveZ: pos.z,
-                })),
-                None,
-            )
+            let EntityID::Player(player_id) = to.get_id() else {
+                return Ok((None, None));
+            };
+            let movement = (to.get_id() != from).then_some(SkillResult::Move(sSkillResult_Move {
+                eCT: target_ct,
+                iID: target_id,
+                iMapNum: instance_id.map_num as i32,
+                iMoveX: pos.x,
+                iMoveY: pos.y,
+                iMoveZ: pos.z,
+            }));
+            (movement, Some(RecallWarp { player_id, instance_id, position: pos }))
         }
 
         SkillType::PhoenixGroup => {
@@ -1392,7 +1474,11 @@ fn handle_skill_cast(
                     BuffType::GroupNano
                 };
                 let buff = cast.skill.make_buff_instance(buff_type, level)?;
-                to.apply_buff(buff_id, buff, Some(from));
+                let added = to.apply_buff(buff_id, buff, Some(from));
+                if added && buff_id == BuffID::BoundingBall {
+                    // Drain wakes the mob and takes aggro on application.
+                    to.take_damage(0, Some(from));
+                }
                 true
             };
 

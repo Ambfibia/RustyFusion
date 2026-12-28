@@ -20,6 +20,8 @@ fn mob_attack(power: i32) -> BasicAttack {
     BasicAttack {
         power,
         crit_chance: Some(0.05),
+        crit_multiplier: 2,
+        rocket_bonus: 0.0,
         attack_style: None,
         charged: false,
     }
@@ -111,6 +113,7 @@ fn player_attacks_keep_their_contract() {
         crit_chance: None,
         attack_style: Some(CombatStyle::Adaptium),
         charged: true,
+        ..mob_attack(0)
     };
     let rolls = DamageRolls {
         variance: 20,
@@ -118,6 +121,41 @@ fn player_attacks_keep_their_contract() {
     };
     let dmg = calculate_damage(&pc, 153, Some(CombatStyle::Blastons), 2, rolls).0;
     assert_eq!(dmg, 20);
+}
+
+#[test]
+fn weapon_crits_and_armor_break_do_not_stack() {
+    use WeaponTargetMode::*;
+    let attack = mob_attack(198);
+    let weapon = |mode, fourth, broken| attack.for_weapon(Some(mode), fourth, broken);
+    assert_eq!(weapon(Sniper, false, false).crit_chance, Some(0.10));
+    assert_eq!(weapon(Melee, false, false).crit_chance, None);
+    for mode in [Pistol, Shotgun, Rocket, Grenade] {
+        assert_eq!(weapon(mode, false, false).crit_chance, Some(0.05));
+    }
+    for mode in [Rocket, Grenade] {
+        assert_eq!(weapon(mode, false, true).crit_chance, Some(0.05));
+    }
+    let crit_damage = |attack: BasicAttack| {
+        assert_eq!(attack.crit_chance, Some(1.0));
+        let rolls = DamageRolls { variance: 20, crit: true };
+        calculate_damage(&attack, 24, None, 0, rolls)
+    };
+    for mode in [Melee, Pistol, Shotgun, Sniper] {
+        assert_eq!(crit_damage(weapon(mode, false, true)), (176 * 2, true));
+    }
+    for broken in [false, true] {
+        assert_eq!(crit_damage(weapon(Melee, true, broken)), (176 * 3, true));
+    }
+}
+
+#[test]
+fn rocket_bonus_scales_final_damage_after_armor_and_boost() {
+    let rolls = DamageRolls { variance: 20, crit: false };
+    for (rocket_bonus, expected) in [(0.0, 220), (0.5, 330), (1.0, 440)] {
+        let attack = BasicAttack { rocket_bonus, charged: true, ..mob_attack(198) };
+        assert_eq!(calculate_damage(&attack, 24, None, 0, rolls), (expected, false));
+    }
 }
 
 type Rx = tokio::sync::mpsc::UnboundedReceiver<ClientMessage>;

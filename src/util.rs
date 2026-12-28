@@ -393,28 +393,27 @@ pub fn make_duration(days: u64, hours: u64, mins: u64, secs: u64) -> Duration {
 }
 
 pub fn get_duration_from_shorthand(shorthand: &str) -> FFResult<Duration> {
-    let mut duration = Duration::from_secs(0);
-    let mut num = 0;
-    for c in shorthand.chars() {
-        if c.is_ascii_digit() {
-            num = num * 10 + c.to_digit(10).unwrap();
-        } else {
-            match c {
-                'd' => duration += Duration::from_secs(num as u64 * 24 * 60 * 60),
-                'h' => duration += Duration::from_secs(num as u64 * 60 * 60),
-                'm' => duration += Duration::from_secs(num as u64 * 60),
-                's' => duration += Duration::from_secs(num as u64),
-                _ => {
-                    return Err(FFError::build(
-                        Severity::Warning,
-                        format!("Invalid shorthand character: {}", c),
-                    ))
-                }
-            }
-            num = 0;
-        }
+    let invalid = || FFError::build(Severity::Warning, "Invalid duration".into());
+    let mut seconds = 0u64;
+    let mut remaining = shorthand;
+    while !remaining.is_empty() {
+        let end = remaining
+            .find(|c: char| !c.is_ascii_digit())
+            .ok_or_else(invalid)?;
+        let amount = remaining[..end].parse::<u32>().map_err(|_| invalid())?;
+        let scale = match remaining.as_bytes()[end] {
+            b'd' => 86400,
+            b'h' => 3600,
+            b'm' => 60,
+            b's' => 1,
+            _ => return Err(invalid()),
+        };
+        seconds = seconds
+            .checked_add(u64::from(amount) * scale)
+            .ok_or_else(invalid)?;
+        remaining = &remaining[end + 1..];
     }
-    Ok(duration)
+    Ok(Duration::from_secs(seconds))
 }
 
 pub fn format_duration(duration: Duration) -> String {
@@ -479,7 +478,8 @@ pub fn slot_num_to_location(mut slot_num: usize) -> FFResult<(ItemLocation, usiz
 
 pub fn weighted_rand(weights: &[i32]) -> usize {
     let sum: i32 = weights.iter().sum();
-    let mut roll = rand::thread_rng().gen_range(0..=sum);
+    // The upper endpoint would give the last entry an extra ticket, even at weight 0.
+    let mut roll = rand::thread_rng().gen_range(0..sum.max(1));
     for (idx, limit) in weights.iter().enumerate() {
         if roll < *limit {
             return idx;

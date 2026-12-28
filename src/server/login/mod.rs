@@ -4,6 +4,7 @@ use ffmonitor::PlayerEvent;
 use tokio::sync::Mutex;
 
 use crate::{
+    database::db_get,
     error::*,
     monitor::{monitor_flush, monitor_queue, MonitorEvent},
     net::{
@@ -61,8 +62,8 @@ pub fn handle_packet<'a>(
             P_CL2LS_REQ_PC_EXIT_DUPLICATE => login::pc_exit_duplicate(key, clients, state),
             P_CL2LS_REQ_SHARD_LIST_INFO => login::shard_list_info(client, state),
             P_CL2LS_REQ_CHECK_CHAR_NAME => login::check_char_name(pkt, client),
-            P_CL2LS_REQ_SAVE_CHAR_NAME => login::save_char_name(pkt, client, state).await,
-            P_CL2LS_REQ_CHAR_CREATE => login::char_create(pkt, client, state).await,
+            P_CL2LS_REQ_SAVE_CHAR_NAME => login::save_char_name(pkt, client, state, db_get()).await,
+            P_CL2LS_REQ_CHAR_CREATE => login::char_create(pkt, client, state, db_get()).await,
             P_CL2LS_REQ_CHAR_DELETE => login::char_delete(pkt, client, state).await,
             P_CL2LS_REQ_SAVE_CHAR_TUTOR => login::save_char_tutor(pkt, client, state).await,
             P_CL2LS_REQ_CHAR_SELECT => login::char_select(pkt, key, clients, state).await,

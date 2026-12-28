@@ -82,6 +82,7 @@ pub fn handle_packet<'a>(
         }
 
         match pkt_id {
+            P_CL2FE_REQ_PC_TIME_TO_GO_WARP => return transport::time_to_go_warp(pkt, &clients, &state).await,
             P_LS2FE_REP_BUDDY_WARP_SUCC => return login::login_buddy_warp_succ(pkt, &state).await,
             P_CL2FE_REQ_SET_PC_BLOCK => return buddy::set_pc_block(pkt, &clients, &state).await,
             P_CL2FE_REQ_PC_EMAIL_UPDATE_CHECK => return email::email_update_check(&clients, &state).await,
@@ -308,7 +309,6 @@ pub fn handle_packet<'a>(
                 transport::warp_use_transportation(pkt, &clients, state)
             }
             P_CL2FE_REQ_PC_WARP_USE_NPC => transport::warp_use_npc(pkt, &clients, state),
-            P_CL2FE_REQ_PC_TIME_TO_GO_WARP => transport::time_to_go_warp(pkt, &clients, state),
             //
             P_CL2FE_REQ_PC_TASK_START => mission::task_start(pkt, clients.get_sender(), state),
             P_CL2FE_REQ_PC_TASK_STOP => mission::task_stop(pkt, clients.get_sender(), state),

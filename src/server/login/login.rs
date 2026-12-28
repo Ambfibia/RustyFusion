@@ -5,7 +5,7 @@ use rand::random;
 
 use crate::{
     config::config_get,
-    database::{db_get, DbImpl as _},
+    database::{db_get, DbImpl},
     defines::*,
     entity::{Combatant, Entity, Player},
     enums::{ItemLocation, ItemType, LoginType, PlayerNameStatus},
@@ -376,17 +376,40 @@ pub async fn save_char_name(
     pkt: Packet,
     client: &FFClient,
     state: &mut LoginServerState,
+    db: &impl DbImpl,
 ) -> FFResult<()> {
-    // TODO failure
-    let acc_id = client.get_account_id()?;
     let pkt: &sP_CL2LS_REQ_SAVE_CHAR_NAME = pkt.get()?;
+    let response = reserve_name(pkt, client.get_account_id()?, state, db)
+        .await
+        .catch_fail(|| {
+            client.send_packet(
+                P_LS2CL_REP_SAVE_CHAR_NAME_FAIL,
+                &sP_LS2CL_REP_SAVE_CHAR_NAME_FAIL::default(),
+            )
+        })?;
+    client.send_packet(P_LS2CL_REP_SAVE_CHAR_NAME_SUCC, &response);
+    Ok(())
+}
 
+async fn reserve_name(
+    pkt: &sP_CL2LS_REQ_SAVE_CHAR_NAME,
+    acc_id: i64,
+    state: &mut LoginServerState,
+    db: &impl DbImpl,
+) -> FFResult<sP_LS2CL_REP_SAVE_CHAR_NAME_SUCC> {
+    let players = state.get_players_mut(acc_id)?;
     let pc_uid = util::get_uid();
     let slot_num = pkt.iSlotNum as usize;
-    if !(1..=4).contains(&slot_num) {
+    if !(1..=4).contains(&slot_num) || players.values().any(|p| p.get_slot_num() == slot_num) {
         return Err(FFError::build(
             Severity::Warning,
-            format!("Bad slot number {}", slot_num),
+            format!("Invalid or occupied character slot {}", slot_num),
+        ));
+    }
+    if !pkt.szFirstName.contains(&0) || !pkt.szLastName.contains(&0) {
+        return Err(FFError::build(
+            Severity::Warning,
+            "Unterminated character name".to_string(),
         ));
     }
 
@@ -411,9 +434,7 @@ pub async fn save_char_name(
     player.last_name = last_name;
     player.flags.name_check = name_check;
 
-    let player_saved = player.clone();
-    let db = db_get();
-    db.init_player(acc_id, &player_saved).await?;
+    db.init_player(acc_id, &player).await?;
     db.update_selected_player(acc_id, slot_num as i32).await?;
 
     let style = &player.get_style();
@@ -424,67 +445,75 @@ pub async fn save_char_name(
         szFirstName: style.szFirstName,
         szLastName: style.szLastName,
     };
-    client.send_packet(P_LS2CL_REP_SAVE_CHAR_NAME_SUCC, &resp);
-    state.get_players_mut(acc_id)?.insert(pc_uid, player);
-
-    Ok(())
+    players.insert(pc_uid, player);
+    Ok(resp)
 }
 
 pub async fn char_create(
     pkt: Packet,
     client: &FFClient,
     state: &mut LoginServerState,
+    db: &impl DbImpl,
 ) -> FFResult<()> {
-    let acc_id = client.get_account_id()?;
     let pkt: &sP_CL2LS_REQ_CHAR_CREATE = pkt.get()?;
+    let response = finish_character(pkt, client.get_account_id()?, state, db)
+        .await
+        .catch_fail(|| {
+            client.send_packet(
+                P_LS2CL_REP_CHAR_CREATE_FAIL,
+                &sP_LS2CL_REP_CHAR_CREATE_FAIL::default(),
+            )
+        })?;
+    client.send_packet(P_LS2CL_REP_CHAR_CREATE_SUCC, &response);
+    Ok(())
+}
 
+async fn finish_character(
+    pkt: &sP_CL2LS_REQ_CHAR_CREATE,
+    acc_id: i64,
+    state: &mut LoginServerState,
+    db: &impl DbImpl,
+) -> FFResult<sP_LS2CL_REP_CHAR_CREATE_SUCC> {
     let pc_uid = pkt.PCStyle.iPC_UID;
-    if let Some(player) = state.get_players_mut(acc_id)?.get_mut(&pc_uid) {
-        player.style = Some(pkt.PCStyle.try_into()?);
-        let player_saved = player.clone();
-        let db = db_get();
-        db.update_player_appearance(&player_saved).await?;
-
-        player
-            .set_item(
-                ItemLocation::Equip,
-                EQUIP_SLOT_UPPERBODY as usize,
-                Some(Item::new(ItemType::UpperBody, pkt.sOn_Item.iEquipUBID)),
-            )
-            .unwrap();
-        player
-            .set_item(
-                ItemLocation::Equip,
-                EQUIP_SLOT_LOWERBODY as usize,
-                Some(Item::new(ItemType::LowerBody, pkt.sOn_Item.iEquipLBID)),
-            )
-            .unwrap();
-        player
-            .set_item(
-                ItemLocation::Equip,
-                EQUIP_SLOT_FOOT as usize,
-                Some(Item::new(ItemType::Foot, pkt.sOn_Item.iEquipFootID)),
-            )
-            .unwrap();
-
-        let player_saved = player.clone();
-        db.save_player(&player_saved).await?;
-
-        let resp = sP_LS2CL_REP_CHAR_CREATE_SUCC {
-            iLevel: player.get_level(),
-            sPC_Style: player.get_style(),
-            sPC_Style2: player.get_style_2(),
-            sOn_Item: pkt.sOn_Item,
-        };
-
-        client.send_packet(P_LS2CL_REP_CHAR_CREATE_SUCC, &resp);
-        Ok(())
-    } else {
-        Err(FFError::build(
-            Severity::Warning,
-            format!("Couldn't get player {}", pc_uid),
-        ))
+    let reserved = state
+        .get_players_mut(acc_id)?
+        .get_mut(&pc_uid)
+        .ok_or_else(|| {
+            FFError::build(Severity::Warning, format!("Couldn't get player {}", pc_uid))
+        })?;
+    // Both database backends save appearance and equipment together. Leave
+    // the reserved character resumable in this session if the save fails.
+    let mut player = reserved.clone();
+    player.style = Some(pkt.PCStyle.try_into()?);
+    for (slot, ty, id) in [
+        (
+            EQUIP_SLOT_UPPERBODY,
+            ItemType::UpperBody,
+            pkt.sOn_Item.iEquipUBID,
+        ),
+        (
+            EQUIP_SLOT_LOWERBODY,
+            ItemType::LowerBody,
+            pkt.sOn_Item.iEquipLBID,
+        ),
+        (EQUIP_SLOT_FOOT, ItemType::Foot, pkt.sOn_Item.iEquipFootID),
+    ] {
+        if id <= 0 {
+            return Err(FFError::build(
+                Severity::Warning,
+                format!("Invalid starter item {ty:?} with ID {id}"),
+            ));
+        }
+        player.set_item(ItemLocation::Equip, slot as usize, Some(Item::new(ty, id)))?;
     }
+    db.save_player(&player).await?;
+    *reserved = player;
+    Ok(sP_LS2CL_REP_CHAR_CREATE_SUCC {
+        iLevel: reserved.get_level(),
+        sPC_Style: reserved.get_style(),
+        sPC_Style2: reserved.get_style_2(),
+        sOn_Item: pkt.sOn_Item,
+    })
 }
 
 pub async fn char_delete(
@@ -647,4 +676,127 @@ pub fn shard_select(
             ),
         ))
     }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+#[tokio::test]
+async fn creation_failures_are_retryable_on_the_same_login() {
+    use crate::net::{ClientMessage, ClientMetadata};
+
+    crate::tabledata::tdata_init().unwrap();
+    let db = crate::database::open_test_sqlite(":memory:").await;
+    let account = db.create_account("creation", "test").await.unwrap();
+    let account_id = account.id;
+    let mut state = LoginServerState::default();
+    state.start_session(account, std::iter::empty(), 1);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let client = FFClient::new(
+        tx,
+        ClientMetadata::new(
+            "127.0.0.1:0".parse().unwrap(),
+            Some(ClientType::GameClient {
+                account_id,
+                serial_key: 1,
+                pc_id: None,
+            }),
+        ),
+    );
+    let mut reply = |expected| {
+        let ClientMessage::SendPacket(p) = rx.try_recv().unwrap() else {
+            panic!("Expected a character reply, not a disconnect");
+        };
+        assert_eq!(p.id(), expected);
+        assert!(rx.try_recv().is_err());
+        p
+    };
+
+    let save = || {
+        Packet::new(
+            P_CL2LS_REQ_SAVE_CHAR_NAME,
+            &sP_CL2LS_REQ_SAVE_CHAR_NAME {
+                iSlotNum: 1,
+                iGender: 1,
+                iFNCode: 1,
+                szFirstName: util::encode_utf16("Test").unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    save_char_name(save(), &client, &mut state, &db)
+        .await
+        .unwrap();
+    let saved = reply(P_LS2CL_REP_SAVE_CHAR_NAME_SUCC);
+    let uid = saved
+        .get::<sP_LS2CL_REP_SAVE_CHAR_NAME_SUCC>()
+        .unwrap()
+        .iPC_UID;
+    assert!(save_char_name(save(), &client, &mut state, &db)
+        .await
+        .is_err());
+    reply(P_LS2CL_REP_SAVE_CHAR_NAME_FAIL)
+        .get::<sP_LS2CL_REP_SAVE_CHAR_NAME_FAIL>()
+        .unwrap();
+
+    let valid = state.get_players_mut(account_id).unwrap()[&uid].get_style();
+    let create = |style, shoes| {
+        Packet::new(
+            P_CL2LS_REQ_CHAR_CREATE,
+            &sP_CL2LS_REQ_CHAR_CREATE {
+                PCStyle: style,
+                sOn_Item: sOnItem {
+                    iEquipUBID: 67,
+                    iEquipLBID: 47,
+                    iEquipFootID: shoes,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    for bad_request in [
+        create(
+            sPCStyle {
+                iPC_UID: 0,
+                ..valid
+            },
+            34,
+        ),
+        create(
+            sPCStyle {
+                iGender: 0,
+                ..valid
+            },
+            34,
+        ),
+        create(valid, 0),
+    ] {
+        assert!(char_create(bad_request, &client, &mut state, &db)
+            .await
+            .is_err());
+        reply(P_LS2CL_REP_CHAR_CREATE_FAIL)
+            .get::<sP_LS2CL_REP_CHAR_CREATE_FAIL>()
+            .unwrap();
+        let pending = &state.get_players_mut(account_id).unwrap()[&uid];
+        assert!(pending.style.is_none());
+        assert!(pending.get_equipped().iter().all(Option::is_none));
+        assert!(db
+            .load_player(account_id, uid)
+            .await
+            .unwrap()
+            .unwrap()
+            .style
+            .is_none());
+    }
+
+    char_create(create(valid, 34), &client, &mut state, &db)
+        .await
+        .unwrap();
+    reply(P_LS2CL_REP_CHAR_CREATE_SUCC)
+        .get::<sP_LS2CL_REP_CHAR_CREATE_SUCC>()
+        .unwrap();
+    let loaded = db.load_player(account_id, uid).await.unwrap().unwrap();
+    assert!(loaded.style.is_some());
+    assert_eq!(loaded.get_equipped().iter().flatten().count(), 3);
 }

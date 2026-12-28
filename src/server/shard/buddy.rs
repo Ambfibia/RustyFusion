@@ -3,6 +3,7 @@ use crate::{
     database::{db_get, DbImpl as _},
     defines::*,
     entity::{BuddyListEntry, Entity, EntityID, Player, PlayerSearchQuery},
+    enums::ItemLocation,
     error::{codes::BuddyWarpErr, *},
     net::{
         packet::{PacketID::*, *},
@@ -488,6 +489,7 @@ pub fn pc_buddy_warp(
 
     {
         let player = state.get_player_mut(pc_id).unwrap();
+        let leaving_instance = player.get_instance_id().map_num != ID_OVERWORLD;
         player.set_position(buddy_position);
         player.set_instance_id(InstanceID {
             map_num: buddy_instance_id.map_num,
@@ -496,27 +498,43 @@ pub fn pc_buddy_warp(
         });
         player.buddy_warp_available_at =
             Some(util::get_timestamp_sec(SystemTime::now()) + BUDDYWARP_INTERVAL);
+        let taros = player.get_taros();
 
+        if leaving_instance {
+            state.ongoing_races.remove(&pc_id);
+        }
         state.entity_map.update(EntityID::Player(pc_id), None, true);
-
-        // this packet in client code seems to just leave group
-        let same_shard_succ_pkt = sP_FE2CL_REP_PC_BUDDY_WARP_SAME_SHARD_SUCC::default();
-
-        // this packet in client code loads the new position
-        let goto_succ_pkt = sP_FE2CL_REP_PC_GOTO_SUCC {
-            iX: buddy_position.x,
-            iY: buddy_position.y,
-            iZ: buddy_position.z,
-        };
-
-        let client = clients.get_sender();
 
         client.send_packet(
             P_FE2CL_REP_PC_BUDDY_WARP_SAME_SHARD_SUCC,
-            &same_shard_succ_pkt,
+            &sP_FE2CL_REP_PC_BUDDY_WARP_SAME_SHARD_SUCC::default(),
         );
 
-        client.send_packet(P_FE2CL_REP_PC_GOTO_SUCC, &goto_succ_pkt);
+        // GOTO preserves the client's current map. Exiting an instance needs
+        // the portal handshake so LOADING_COMPLETE reattaches the player.
+        if leaving_instance {
+            let warp = sP_FE2CL_REP_PC_WARP_USE_NPC_SUCC {
+                iX: buddy_position.x,
+                iY: buddy_position.y,
+                iZ: buddy_position.z,
+                eIL: ItemLocation::end(),
+                iItemSlotNum: unused!(),
+                Item: None.into_proto(),
+                iCandy: taros as i32,
+            };
+            client.send_packet(P_FE2CL_REP_PC_WARP_USE_NPC_SUCC, &warp);
+        } else {
+            let goto = sP_FE2CL_REP_PC_GOTO_SUCC {
+                iX: buddy_position.x,
+                iY: buddy_position.y,
+                iZ: buddy_position.z,
+            };
+            client.send_packet(P_FE2CL_REP_PC_GOTO_SUCC, &goto);
+            // Same-world GOTO has no LOADING_COMPLETE handshake. Restore
+            // visibility immediately, even when both buddies remain still.
+            let chunk = state.get_player(pc_id)?.get_chunk_coords();
+            state.entity_map.update(EntityID::Player(pc_id), Some(chunk), true);
+        }
 
         Ok(())
     }
@@ -802,4 +820,125 @@ async fn lookup_buddy_entry(pc_uid: i64) -> FFResult<BuddyListEntry> {
         .await?
         .ok_or_else(|| FFError::build(Severity::Warning, format!("Player {} not found", pc_uid)))?;
     Ok(BuddyListEntry::new(&player))
+}
+
+#[cfg(test)]
+mod buddy_warp_tests {
+    use super::*;
+    use crate::{
+        chunk::{EntityMap, TickMode},
+        enums::{ItemType, RacingMode},
+        item::Item,
+        net::{ClientMessage, ClientMetadata, ClientType, FFClient},
+        racing::RaceState,
+        server::shard::pc::pc_loading_complete,
+        tabledata::tdata_init,
+        Position,
+    };
+    use std::collections::HashMap;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    fn fixture(
+        origin: InstanceID,
+    ) -> (ShardServerState, HashMap<usize, FFClient>, UnboundedReceiver<ClientMessage>) {
+        tdata_init().unwrap();
+        let mut state = ShardServerState::default();
+        state.entity_map = EntityMap::default();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = FFClient::new(tx, ClientMetadata::new(
+            "127.0.0.1:39024".parse().unwrap(),
+            Some(ClientType::GameClient { account_id: 1, serial_key: 1, pc_id: Some(1) }),
+        ));
+        let mut buddy = Player::new(22, 0);
+        buddy.set_player_id(2);
+        buddy.style = Some(Default::default());
+        buddy.set_position(Position::new(482400, 435900, -17997));
+        let mut player = Player::new(11, 0);
+        player.set_player_id(1);
+        player.set_client(client.clone());
+        player.add_buddy(BuddyListEntry::new(&buddy)).unwrap();
+        player.set_instance_id(origin);
+        player.set_position(Position::new(130715, 223861, -16066));
+        player.set_taros(1234);
+        player.set_item(ItemLocation::Inven, 0, Some(Item::new(ItemType::Hand, 781))).unwrap();
+        let chunk = player.get_chunk_coords();
+        state.player_uid_to_id.insert(22, 2);
+        state.entity_map.track(Box::new(buddy), TickMode::Always);
+        state.entity_map.track(Box::new(player), TickMode::Always);
+        state.entity_map.update(EntityID::Player(1), Some(chunk), false);
+        (state, HashMap::from([(1, client)]), rx)
+    }
+
+    fn request() -> Packet {
+        Packet::new(P_CL2FE_REQ_PC_BUDDY_WARP, &sP_CL2FE_REQ_PC_BUDDY_WARP {
+            iBuddyPCUID: 22, iSlotNum: 0,
+        }).unwrap()
+    }
+
+    fn replies(rx: &mut UnboundedReceiver<ClientMessage>) -> Vec<Packet> {
+        std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|message| match message {
+            ClientMessage::SendPacket(packet) => Some(packet),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn only_committed_buddy_exit_retires_the_race_and_reloads_the_world() {
+        let origin = InstanceID { map_num: 75, instance_num: Some(7), ..Default::default() };
+        let (mut state, connections, mut rx) = fixture(origin);
+        let clients = ClientMap::new(1, &connections);
+        let pc = EntityID::Player(1);
+        let from = state.entity_map.get_entity_chunk(pc).unwrap();
+        state.ongoing_races.insert(1, RaceState::new(1, 75, RacingMode::Record, 10, None));
+        state.get_player_mut(2).unwrap().set_instance_id(origin);
+        assert!(pc_buddy_warp(request(), &clients, &mut state).is_err());
+        assert_eq!(replies(&mut rx)[0].id(), P_FE2CL_REP_PC_BUDDY_WARP_FAIL);
+        assert!(state.ongoing_races.contains_key(&1));
+        assert_eq!(state.entity_map.get_entity_chunk(pc), Some(from));
+        assert!(!state.get_player(1).unwrap().is_warp_on_cooldown());
+
+        state.get_player_mut(2).unwrap().set_instance_id(InstanceID::default());
+        pc_buddy_warp(request(), &clients, &mut state).unwrap();
+        let packets = replies(&mut rx);
+        assert_eq!(packets.iter().map(Packet::id).collect::<Vec<_>>(), [
+            P_FE2CL_REP_PC_BUDDY_WARP_SAME_SHARD_SUCC, P_FE2CL_REP_PC_WARP_USE_NPC_SUCC,
+        ]);
+        let warp = packets[1].get::<sP_FE2CL_REP_PC_WARP_USE_NPC_SUCC>().unwrap();
+        let destination = state.get_player(2).unwrap().get_position();
+        assert_eq!(Position::new(warp.iX, warp.iY, warp.iZ), destination);
+        assert_eq!({ warp.iCandy }, 1234);
+        assert_eq!({ warp.eIL }, 4);
+        assert_eq!({ warp.Item.iID }, 0);
+        let player = state.get_player(1).unwrap();
+        assert_eq!(player.get_position(), destination);
+        assert_eq!(player.get_instance_id(), InstanceID::default());
+        assert_eq!(player.get_item(ItemLocation::Inven, 0).unwrap().unwrap().id, 781);
+        assert!(player.is_warp_on_cooldown());
+        assert!(!state.ongoing_races.contains_key(&1));
+        assert!(state.entity_map.get_entity_chunk(pc).is_none());
+
+        let loaded = Packet::new(P_CL2FE_REQ_PC_LOADING_COMPLETE,
+            &sP_CL2FE_REQ_PC_LOADING_COMPLETE { iPC_ID: 0 }).unwrap();
+        pc_loading_complete(loaded, &clients, &mut state).unwrap();
+        assert_eq!(state.entity_map.get_entity_chunk(pc), Some(state.get_player(1).unwrap().get_chunk_coords()));
+        let packets = replies(&mut rx);
+        assert!(packets.iter().any(|p| p.id() == P_FE2CL_REP_PC_LOADING_COMPLETE_SUCC));
+        assert!(packets.iter().all(|p| p.id() != P_FE2CL_INSTANCE_MAP_INFO));
+    }
+
+    #[test]
+    fn overworld_buddy_warp_still_uses_goto() {
+        let (mut state, connections, mut rx) = fixture(InstanceID::default());
+        let destination = state.get_player(2).unwrap().get_chunk_coords();
+        state.entity_map.update(EntityID::Player(2), Some(destination), false);
+        pc_buddy_warp(request(), &ClientMap::new(1, &connections), &mut state).unwrap();
+        let packets = replies(&mut rx);
+        assert_eq!(packets.iter().map(Packet::id).collect::<Vec<_>>(), [
+            P_FE2CL_REP_PC_BUDDY_WARP_SAME_SHARD_SUCC, P_FE2CL_REP_PC_GOTO_SUCC, P_FE2CL_PC_NEW,
+        ]);
+        let pos = packets[1].get::<sP_FE2CL_REP_PC_GOTO_SUCC>().unwrap();
+        assert_eq!(Position::new(pos.iX, pos.iY, pos.iZ), state.get_player(2).unwrap().get_position());
+        assert_eq!(state.entity_map.get_entity_chunk(EntityID::Player(1)), Some(destination));
+        assert_eq!(packets[2].get::<sP_FE2CL_PC_NEW>().unwrap().PCAppearanceData.iID, 2);
+    }
 }

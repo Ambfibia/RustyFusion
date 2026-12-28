@@ -36,6 +36,48 @@ fn reply(rx: &mut Rx, id: PacketID) -> Packet {
 }
 
 #[test]
+fn warp_away_preserves_living_hp_and_nanos_and_only_xcom_revives() {
+    use crate::{enums::PCRegenType, net::ClientMap};
+    use std::collections::HashMap;
+
+    let (mut state, client, mut rx) = fixture();
+    let clients = HashMap::from([(1usize, client)]);
+    let sender = ClientMap::new(1, &clients);
+    let regen = |kind: PCRegenType| {
+        Packet::new(P_CL2FE_REQ_PC_REGEN, &sP_CL2FE_REQ_PC_REGEN {
+            iRegenType: kind as i32,
+            ..Default::default()
+        }).unwrap()
+    };
+    let player = state.get_player_mut(1).unwrap();
+    player.unlock_nano(9).unwrap();
+    player.tune_nano(9, Some(25)).unwrap();
+    player.change_nano(0, Some(9)).unwrap();
+    player.activate_nano(0).unwrap();
+    player.get_nano_mut(9).unwrap().set_stamina(113);
+    let max_hp = player.get_max_hp();
+    let hp = player.set_hp(max_hp - 30);
+    assert!(super::pc::pc_regen(regen(PCRegenType::Xcom), &sender, &mut state).is_err());
+    super::pc::pc_regen(regen(PCRegenType::Unstick), &sender, &mut state).unwrap();
+    let packet = reply(&mut rx, P_FE2CL_REP_PC_REGEN_SUCC);
+    let data = packet.get::<sP_FE2CL_REP_PC_REGEN_SUCC>().unwrap().PCRegenData;
+    assert_eq!({ data.iHP }, hp);
+    assert_eq!({ data.iActiveNanoSlotNum }, 0);
+    assert_eq!({ data.Nanos[0].iStamina }, 113);
+    let player = state.get_player_mut(1).unwrap();
+    assert_eq!(player.get_hp(), hp);
+    assert_eq!(player.get_nano(9).unwrap().get_stamina(), 113);
+    player.set_hp(0);
+    assert!(super::pc::pc_regen(regen(PCRegenType::Unstick), &sender, &mut state).is_err());
+    assert!(state.get_player(1).unwrap().is_dead());
+    super::pc::pc_regen(regen(PCRegenType::Xcom), &sender, &mut state).unwrap();
+    let packet = reply(&mut rx, P_FE2CL_REP_PC_REGEN_SUCC);
+    let data = packet.get::<sP_FE2CL_REP_PC_REGEN_SUCC>().unwrap().PCRegenData;
+    assert_eq!({ data.iHP }, max_hp / 2);
+    assert_eq!({ data.Nanos[0].iStamina }, 75);
+}
+
+#[test]
 fn recall_ack_selects_npc_identity_and_registration_replaces_only_recall_target() {
     let (mut state, client, mut rx) = fixture();
     let pre = state.get_player(1).unwrap().get_pre_warp().clone();

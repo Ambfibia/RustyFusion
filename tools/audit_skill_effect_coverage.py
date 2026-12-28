@@ -15,8 +15,8 @@ CONTRACTS = {
  10: ("Jump", "implemented", "Status.UpdateSkillBuff adds source value to base jump velocity"),
  11: ("Run", "implemented", "Status.UpdateSkillBuff adds source value; vehicle max before snare"),
  12: ("Stealth", "implemented", "condition; OpenFusion sight range /3; original VFX publication separate"),
- 14: ("MiniMapEnemy", "implemented-continuation", "condition/icon plus ordinary server-interest enemy detector readout; original minimap styling not claimed"),
- 15: ("MiniMapTreasure", "implemented-continuation", "condition/icon plus strict native shiny-interest treasure detector readout; original minimap styling not claimed"),
+ 14: ("MiniMapEnemy", "implemented", "condition 13 shows live enemy markers from the NPC table"),
+ 15: ("MiniMapTreasure", "implemented", "condition 14 shows native shiny interests on the minimap with mapIconsEx[26]"),
  16: ("Phoenix", "implemented", "authorized dead self revive; consumes active Nano only"),
  17: ("ProtectBattery", "implemented", "blocks accepted BatteryDrain skill"),
  18: ("ProtectInfection", "implemented", "infection blocked; Nano protection consumes3 stamina; shiny exception"),
@@ -29,7 +29,7 @@ CONTRACTS = {
  26: ("PhoenixGroup", "implemented", "real group cast creates10s one-shot authorization; native12 result; regen4"),
  27: ("Recall", "implemented", "registered same-instance RXCom; verified server route integration"),
  28: ("RecallGroup", "implemented", "same-instance group routing; explicit registered Recall Point"),
- 29: ("RetroRocketSelf", "external-dispatch", "weapon projectile path; no general Nano trailer"),
+ 29: ("RetroRocketSelf", "external-dispatch", "caster movement on client with shard cost and PC_TICK"),
  30: ("BloodSucking", "implemented", "actual caster heal16 + target damage20; capped HP; native36 trailer"),
  31: ("BoundingBall", "implemented", "local OpenFusion2%maxHP per2s; native periodic damage20"),
  32: ("Invulnerable", "implemented", "damage and hostile debuffs blocked"),
@@ -37,7 +37,7 @@ CONTRACTS = {
  34: ("ReturnHomeHeal", "implemented", "NPC retreat reset path and capped healing16"),
  35: ("BuffHeal", "unresolved", "flag24 + source duration/icon works; local OpenFusion has no heal proc; no proven A/B/C periodic formula"),
  36: ("ExtraBank", "unresolved", "flag25 mapping exists; item130 rejected before consumption until value500 capacity contract is proved; native distributor has no36 case"),
- 40: ("Dash", "unresolved", "accepted IDs5/69/87 not loaded by Rust enum; absent local OpenFusion enum/native35-case distributor; movement contract not proved"),
+ 40: ("Dash", "implemented-continuation", "caster movement on client with shard cost and PC_TICK"),
 }
 
 def audit(xdt):
@@ -67,9 +67,16 @@ def audit(xdt):
         elif subtype==11: runtime='unsupported-native0104-Nanocom-equipment/rejected-unconsumed'
         use(sid, 'general-item-subtype'+str(subtype), r['m_iItemNumber'], 'm_iLinkSkill', runtime)
     for r in xdt['m_pShinyTable']['m_pShinyData']: use(r['m_iSkillNumber'], 'shiny', r['m_iShinyID'], 'm_iSkillNumber')
+    # RustyFusion overlays these authored effects on the historical shiny rows.
+    for table in xdt.get('_ffone', {}).get('tables', []):
+        for egg in table.get('value', {}).get('ffone_egg_tips', {}).get('EggTypes', []):
+            use(egg['EffectId'], 'egg', egg['Id'], 'EffectId')
     rows = []
     for sid, row in sorted(skills.items()):
         ty = row['m_iSkillType']; name, status, semantics = CONTRACTS[ty]
+        if ty == 35 and any(c['kind'] == 'egg' for c in uses[sid]):
+            status = 'implemented-continuation'
+            semantics = 'egg source only, XDT per-thousand HP and repeat in tenths, timed Heal 24'
         rows.append({'id':sid,'type':ty,'name':name,'status':status,'semantics':semantics,'consumers':uses[sid],
           'passive':row['m_iBatteryDrainType']==2,'target_type':row['m_iTargetType'],
           'costs':row['m_iBatteryDrainUse'],'cooldown_tenths':row['m_iCoolTime'],'duration_tenths':row['m_iDurationTime']})

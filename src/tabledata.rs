@@ -346,6 +346,12 @@ struct ItemReference {
     Type: i32,
 }
 
+struct CrateCandidate {
+    item: Item,
+    rarity: i32,
+    weight: i32,
+}
+
 struct EggData {
     egg_stats: HashMap<i32, EggStats>,
     eggs: Vec<EggSpawnData>,
@@ -433,6 +439,17 @@ impl TableData {
             path_data: load_path_data().map_err(|e| format!("Error loading path data: {}", e))?,
             egg_data: load_egg_data().map_err(|e| format!("Error loading egg data: {}", e))?,
         };
+        // Some seasonal shops ship before their rewards. Filter the catalog
+        // once so both the wire listing and the purchase check exclude them.
+        let drops = &data.drop_data;
+        let loot = &data.xdt_data.economy.loot;
+        for vendor in data.xdt_data.vendor_data.values_mut() {
+            vendor.retain_available_crates(|id| {
+                drops.crate_data.contains_key(&i32::from(id))
+                    || drops.nano_capsules.contains_key(&id)
+                    || loot.iter().any(|s| s.category.is_crate() && s.id == i32::from(id))
+            });
+        }
         for egg in &data.xdt_data.egg_catalog.eggs {
             if egg.effect_id != 0 && data.get_skill(egg.effect_id as i16).is_err() { return Err(format!("Egg {} has unknown effect {}", egg.id, egg.effect_id)); }
             if egg.drop_crate_id != 0 && !data.xdt_data.item_data.contains_key(&(egg.drop_crate_id, ItemType::Chest)) { return Err(format!("Egg {} has unknown crate {}", egg.id, egg.drop_crate_id)); }
@@ -768,7 +785,7 @@ impl TableData {
         self.drop_data.nano_capsules.get(&crate_id).copied()
     }
 
-    pub fn get_item_from_crate(&self, crate_id: i16, gender: i32) -> FFResult<Item> {
+    fn crate_pool(&self, crate_id: i16, gender: i32) -> FFResult<(Vec<CrateCandidate>, Vec<i32>)> {
         let crate_data =
             self.drop_data
                 .crate_data
@@ -796,78 +813,73 @@ impl TableData {
                 format!("No rarity data for id {}", crate_data.RarityWeightID),
             ))?;
 
-        // generate a rarity from the rarity weights. rarities start at 1
-        let rarity = (util::weighted_rand(&rarity_weights.Weights) + 1) as i32;
-
-        // build a pool of eligible items
-        let mut item_pool = Vec::new();
-        for item_ref_id in &item_set.ItemReferenceIDs {
-            let eligible: FFResult<bool> = (|| {
-                let item_ref = self
-                    .drop_data
-                    .item_refs
-                    .get(item_ref_id)
-                    .ok_or(FFError::build(
-                        Severity::Warning,
-                        format!("No item ref with id {}", item_ref_id),
-                    ))?;
-                let item_stats = self
-                    .get_item_stats(item_ref.ItemID as i16, (item_ref.Type as i16).try_into()?)?;
-                let item_rarity = *item_set
-                    .AlterRarityMap
-                    .get(&item_ref_id.to_string())
-                    .unwrap_or(&(item_stats.rarity.unwrap_or(0) as i32));
-                let item_gender = *item_set
-                    .AlterGenderMap
-                    .get(&item_ref_id.to_string())
-                    .unwrap_or(&(item_stats.gender.unwrap_or(0) as i32));
-
-                // rarity checks
-                if item_rarity != 0 && !item_set.IgnoreRarity && rarity != item_rarity {
-                    return Ok(false);
-                }
-
-                // gender checks
-                if item_gender != 0 && !item_set.IgnoreGender && gender != item_gender {
-                    return Ok(false);
-                }
-
-                Ok(true)
-            })();
-            match eligible {
-                Ok(eligible) => {
-                    if eligible {
-                        item_pool.push(*item_ref_id);
-                    }
-                }
-                Err(e) => log(e.get_severity(), e.get_msg()),
+        let mut pool = Vec::with_capacity(item_set.ItemReferenceIDs.len());
+        for id in &item_set.ItemReferenceIDs {
+            let entry = self.drop_data.item_refs.get(id).ok_or_else(|| {
+                FFError::build(
+                    Severity::Warning,
+                    format!("Missing item reference {id} in crate {crate_id}"),
+                )
+            })?;
+            let key = id.to_string();
+            let ty = (entry.Type as i16).try_into()?;
+            let stats = self.get_item_stats(entry.ItemID as i16, ty)?;
+            let required = item_set
+                .AlterGenderMap
+                .get(&key)
+                .copied()
+                .unwrap_or(i32::from(stats.gender.unwrap_or(0)));
+            if !item_set.IgnoreGender && required != 0 && required != gender {
+                continue;
             }
+            let weight = item_set
+                .AlterItemWeightMap
+                .get(&key)
+                .copied()
+                .unwrap_or(item_set.DefaultItemWeight);
+            if weight <= 0 {
+                continue;
+            }
+            // General items and chests have no m_iRarity in XDT. OpenFusion gives
+            // them rarity 1. Only an explicit zero participates in every tier.
+            let rarity = item_set
+                .AlterRarityMap
+                .get(&key)
+                .copied()
+                .unwrap_or(i32::from(stats.rarity.unwrap_or(1)));
+            pool.push(CrateCandidate {
+                item: Item::new(ty, entry.ItemID as i16),
+                rarity: if item_set.IgnoreRarity { 0 } else { rarity },
+                weight,
+            });
         }
 
-        if item_pool.is_empty() {
+        // Racing crates often contain a single set. Roll only among tiers that
+        // this player can actually receive, preserving the relative weights.
+        let mut weights = rarity_weights.Weights.clone();
+        for (index, weight) in weights.iter_mut().enumerate() {
+            if !pool
+                .iter()
+                .any(|v| v.rarity == 0 || v.rarity == index as i32 + 1)
+            {
+                *weight = 0;
+            }
+        }
+        if !weights.iter().any(|&weight| weight > 0) {
             return Err(FFError::build(
                 Severity::Warning,
-                format!("Item pool was empty: id {}, gender {}", crate_id, gender),
+                format!("No eligible rewards in crate {crate_id} for gender {gender}"),
             ));
         }
+        Ok((pool, weights))
+    }
 
-        // get the weights for each item
-        let mut item_weights = vec![item_set.DefaultItemWeight; item_pool.len()];
-        for (idx, item_ref_id) in item_pool.iter().enumerate() {
-            let override_weight = item_set.AlterItemWeightMap.get(&item_ref_id.to_string());
-            if let Some(weight) = override_weight {
-                item_weights[idx] = *weight;
-            }
-        }
-
-        // select an item
-        let rolled_item_ref_id = item_pool[util::weighted_rand(&item_weights)];
-        let rolled_item_ref = self.drop_data.item_refs.get(&rolled_item_ref_id).unwrap();
-
-        Ok(Item::new(
-            (rolled_item_ref.Type as i16).try_into()?,
-            rolled_item_ref.ItemID as i16,
-        ))
+    pub fn get_item_from_crate(&self, crate_id: i16, gender: i32) -> FFResult<Item> {
+        let (mut pool, weights) = self.crate_pool(crate_id, gender)?;
+        let rarity = (util::weighted_rand(&weights) + 1) as i32;
+        pool.retain(|v| v.rarity == 0 || v.rarity == rarity);
+        let item_weights: Vec<_> = pool.iter().map(|v| v.weight).collect();
+        Ok(pool[util::weighted_rand(&item_weights)].item)
     }
 
     pub fn get_mob_reward(&self, mob_type: i32) -> FFResult<Reward> {
@@ -1277,6 +1289,7 @@ fn load_item_data(
                 max_stack_size: data.m_iStackNumber as u16,
                 required_level: data.m_iMinReqLev.unwrap_or(0) as i16,
                 mentor: data.m_iMentor.map(|mentor| mentor as i16),
+                cash_item: data.m_iCashAble.is_some_and(|value| value > 0),
                 general_kind: data.m_iItemType,
                 linked_skill: data.m_iLinkSkill.filter(|id| *id > 0).map(|id| i16::try_from(id)).transpose().map_err(|_| "Linked general skill exceeds i16")?,
                 stimpack_attribute: data.m_iStimPackAttri,
@@ -1348,10 +1361,12 @@ fn load_vendor_data(root: &Map<String, Value>) -> Result<HashMap<i32, VendorData
             id: vendor_data_entry.m_iitemID,
         };
 
-        vendor_data
-            .entry(key)
-            .or_insert_with(|| VendorData::new(key))
-            .insert(vendor_data_entry);
+        let vendor = vendor_data.entry(key).or_insert_with(|| VendorData::new(key));
+        // The 0104 vehicle catalogs repeat pages with overlapping stock. Keep
+        // the first sort index for each product. Native offers can have conditions.
+        if !vendor.has_item(vendor_data_entry.id, vendor_data_entry.ty) {
+            vendor.insert(vendor_data_entry);
+        }
     }
     for listing in crate::economy::load(root)?.vendors {
         let mut vendor=VendorData::new(listing.id);
@@ -1908,7 +1923,7 @@ fn load_mission_data(root: &Map<String, Value>) -> Result<MissionData, String> {
     let reward_data = get_array(table, MISSION_TABLE_REWARD_DATA_KEY)?;
 
     let mut mission_defs = HashMap::new();
-    let mut task_defs = HashMap::new();
+    let mut task_defs: HashMap<i32, TaskDefinition> = HashMap::new();
     for v in mission_data.iter().skip(1) {
         let entry: MissionDataEntry = serde_json::from_value(v.clone())
             .map_err(|e| format!("Malformed mission data entry: {} {}", e, v))?;
@@ -1927,8 +1942,8 @@ fn load_mission_data(root: &Map<String, Value>) -> Result<MissionData, String> {
             _ => format!("Mission #{}", mission_id),
         };
 
-        // create mission entry if this is the first time we've seen it
-        mission_defs
+        // Guide missions can serialize a retry stage before the actual giver.
+        let mission = mission_defs
             .entry(mission_id)
             .or_insert_with(|| MissionDefinition {
                 mission_id,
@@ -1936,6 +1951,12 @@ fn load_mission_data(root: &Map<String, Value>) -> Result<MissionData, String> {
                 first_task_id: task_id,
                 mission_type,
             });
+        if matches!(mission.mission_type, MissionType::Guide)
+            && entry.m_iHNPCID > 0
+            && task_defs.get(&mission.first_task_id).is_some_and(|first| first.prereq_npc_type.is_none())
+        {
+            mission.first_task_id = task_id;
+        }
 
         // create task definition
         let task_def = TaskDefinition {
@@ -2709,9 +2730,9 @@ fn load_path_data() -> Result<PathData, String> {
 
     fn load_slider_path(root: &Map<String, Value>) -> Result<Path, String> {
         const SLIDER_TABLE_KEY: &str = "slider";
-        const SLIDER_SPEED: i32 = 1200;
+        const SLIDER_SPEED: i32 = 2000;
         const SLIDER_SPEED_SLOW: i32 = 450;
-        const SLIDER_STOP_TICKS: usize = 16;
+        const SLIDER_STOP_SECONDS: usize = 16;
 
         let slider_table = get_object(root, SLIDER_TABLE_KEY)?;
         let mut points = Vec::new();
@@ -2732,7 +2753,7 @@ fn load_path_data() -> Result<PathData, String> {
                 } else {
                     SLIDER_SPEED
                 },
-                stop_ticks: if is_stop { SLIDER_STOP_TICKS } else { 0 },
+                stop_ticks: if is_stop { SLIDER_STOP_SECONDS } else { 0 },
             });
             was_stop = is_stop;
         }
@@ -2888,6 +2909,397 @@ mod tests {
     use super::*;
 
     #[test]
+    fn configured_crates_and_race_rewards_have_eligible_items() {
+        let tables = tdata_init().unwrap();
+        let drops = &tables.drop_data;
+        for &id in drops.crate_data.keys() {
+            for gender in [1, 2] {
+                let (pool, weights) = tables
+                    .crate_pool(id as i16, gender)
+                    .unwrap_or_else(|e| panic!("Crate {id}, gender {gender}: {e:?}"));
+                assert!(weights.iter().any(|&w| w > 0));
+                for (index, &weight) in weights.iter().enumerate() {
+                    if weight > 0 {
+                        assert!(
+                            pool.iter()
+                                .any(|v| v.weight > 0
+                                    && (v.rarity == 0 || v.rarity == index as i32 + 1)),
+                            "Crate {id} rolls an empty rarity for gender {gender}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let prizes: Vec<_> = drops
+            .race_data
+            .values()
+            .flat_map(|race| race.rank_rewards.iter().copied())
+            .filter(|&id| id > 0)
+            .collect();
+        assert_eq!(drops.race_data.len(), 32);
+        assert_eq!(prizes.len(), 95);
+        for id in prizes {
+            assert!(drops.crate_data.contains_key(&id), "Race reward {id}");
+            tables.get_item_stats(id as i16, ItemType::Chest).unwrap();
+        }
+        for id in [1055, 1060, 1065] {
+            let (pool, weights) = tables.crate_pool(id, 1).unwrap();
+            assert_eq!(&weights[..3], &[0, 0, 0]);
+            assert!(weights[3] > 0);
+            let pieces: HashSet<_> = pool.iter().map(|v| (v.item.ty as i16, v.item.id)).collect();
+            assert_eq!(pieces, HashSet::from([(1, 123), (2, 116), (3, 117)]));
+        }
+    }
+
+    #[test]
+    fn golden_eggs_cover_all_levels_with_power_items_and_equipment() {
+        let tables = tdata_init().unwrap();
+        let warps = &tables.xdt_data.instance_data.warp_data;
+        for spawn in &tables.egg_data.eggs {
+            tables.get_egg_stats(spawn.egg_type).unwrap();
+            let map = spawn.map_num.unwrap_or(0);
+            assert!(map == 0 || warps.values().any(|warp| warp.map_num == map));
+        }
+        for id in 1183..=1186 {
+            let (items, _) = tables.crate_pool(id, 1).unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].item.ty, ItemType::Back);
+        }
+        for level in 1..=36 {
+            let ty = 16 + level;
+            let id = 180 + level as i16;
+            assert!(
+                tables.egg_data.eggs.iter().any(|s| s.egg_type == ty),
+                "Level {level}"
+            );
+            assert_eq!(tables.get_egg_stats(ty).unwrap().crate_id, Some(id));
+            // The Shiny table inserts buffs between the golden egg models.
+            let egg = tables
+                .xdt_data
+                .egg_catalog
+                .eggs
+                .iter()
+                .find(|e| e.id == ty)
+                .unwrap();
+            let offset = match ty {
+                17..=30 => 0,
+                31..=40 => 4,
+                _ => 5,
+            };
+            assert_eq!(egg.model_type, ty + offset);
+            for gender in [1, 2] {
+                let (pool, weights) = tables.crate_pool(id, gender).unwrap();
+                assert_eq!(weights, [65, 35]);
+                for v in pool {
+                    let expected = if v.item.ty == ItemType::General { 1 } else { 2 };
+                    assert_eq!(v.rarity, expected, "Level {level}, {:?}", v.item);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coco_vendors_sell_four_eggs_each_with_openable_mystery_crates() {
+        let tables = tdata_init().unwrap();
+        for npc in 3213..=3217 {
+            assert!(tables.npcs.iter().any(|s| s.npc_type == npc));
+            let vendor = tables.get_vendor_data(npc).unwrap();
+            for quality in 0..4 {
+                let id = 1141 + (npc as i16 - 3213) * 8 + quality;
+                assert!(vendor.has_item(id, ItemType::Chest));
+                for gender in [1, 2] {
+                    let mystery = tables.get_item_from_crate(id, gender).unwrap();
+                    assert_eq!(mystery, Item::new(ItemType::Chest, id + 4));
+                    let (pool, weights) = tables.crate_pool(mystery.id, gender).unwrap();
+                    assert!(pool.iter().all(|v| (v.item.ty as i16) < 7));
+                    if quality < 2 {
+                        assert_eq!(weights[3], 0);
+                    }
+                    if quality == 3 {
+                        assert_eq!(weights[0], 0);
+                    }
+                }
+            }
+        }
+        assert!(tables
+            .get_vendor_data(3475)
+            .unwrap()
+            .has_item(648, ItemType::UpperBody));
+        let easter = tables.get_vendor_data(3218).unwrap();
+        assert!(easter.has_item(35, ItemType::Vehicle));
+        assert!(easter.has_item(1193, ItemType::Chest));
+        assert!(tables.npcs.iter().any(|s| s.npc_type == 3218));
+        for gender in [1, 2] {
+            let (pool, weights) = tables.crate_pool(1193, gender).unwrap();
+            // Estimated from the 47 visible rewards in the Retrobution opening
+            // footage (YouTube Hy3Tz5ClQOQ, 0:32–1:44), grouped by XDT rarity.
+            assert_eq!(weights, [8, 0, 38, 1]);
+            let mut rewards: Vec<_> = pool
+                .iter()
+                .map(|v| (v.item.ty as i16, v.item.id, v.rarity))
+                .collect();
+            rewards.sort_unstable();
+            assert_eq!(
+                rewards,
+                [
+                    (1, 510, 3),
+                    (2, 489, 3),
+                    (3, 496, 3),
+                    (4, 203, 3),
+                    (4, 204, 3),
+                    (4, 205, 3),
+                    (4, 206, 3),
+                    (4, 207, 4),
+                    (4, 208, 3),
+                    (5, 70, 3),
+                    (5, 71, 3),
+                    (6, 77, 3),
+                    (6, 79, 3),
+                    (6, 80, 3),
+                    (7, 6, 1),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn vehicle_shops_keep_distinct_offers_from_overlapping_pages() {
+        let tables = tdata_init().unwrap();
+        for (npc, count, expected) in [
+            (687, 1, vec![10, 11, 12, 24, 25, 26, 27, 28, 29, 30, 39]),
+            (790, 2, vec![31, 32]),
+        ] {
+            assert_eq!(
+                tables.npcs.iter().filter(|s| s.npc_type == npc).count(),
+                count
+            );
+            let rows = tables.get_vendor_data(npc).unwrap().as_arr().unwrap();
+            let mut items = Vec::new();
+            for row in rows.iter().filter(|row| row.item.iID > 0) {
+                assert_eq!(row.item.iType as i32, ItemType::Vehicle as i32);
+                if npc == 790 {
+                    assert_eq!(row.fBuyCost as u32, 35_000);
+                }
+                items.push(row.item.iID);
+            }
+            items.sort_unstable();
+            assert_eq!(items, expected);
+        }
+    }
+
+    #[test]
+    fn placed_shops_have_a_valid_wire_catalog() {
+        let tables = tdata_init().unwrap();
+        let types: HashSet<_> = tables.npcs.iter().map(|s| s.npc_type).collect();
+        for (&id, vendor) in &tables.xdt_data.vendor_data {
+            if !types.contains(&id) {
+                continue;
+            }
+            let rows = vendor.as_arr().unwrap();
+            assert!(rows.iter().any(|row| row.item.iID != 0), "Empty shop {id}");
+            for row in rows.iter().filter(|row| row.item.iID != 0) {
+                let ty = row.item.iType.try_into().unwrap();
+                let price = tables.get_item_stats(row.item.iID, ty).unwrap().buy_price;
+                assert!(vendor.has_item(row.item.iID, ty));
+                assert_eq!(row.iVendorID as i32, id);
+                assert_eq!(row.fBuyCost as u32, price, "Shop {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn mission_hand_ins_have_a_source_for_each_quest_item() {
+        let tables = tdata_init().unwrap();
+        let data = &tables.xdt_data.mission_data;
+        for mission in data.mission_definitions.values() {
+            let mut bag = HashMap::<i16, usize>::new();
+            let mut seen = HashSet::new();
+            let mut next = Some(mission.first_task_id);
+            while let Some(id) = next {
+                assert!(seen.insert(id), "Repeated step {id} in mission {}", mission.mission_id);
+                let task = &data.task_definitions[&id];
+                for (&item, &change) in &task.given_qitems {
+                    let count = bag.entry(item).or_default();
+                    *count = count.saturating_add_signed(change);
+                }
+                for (&item, &required) in &task.obj_qitems {
+                    let count = bag.entry(item).or_default();
+                    if task.dropped_qitems.get(&item).is_some_and(|rate| *rate > 0.0) {
+                        assert!(!task.obj_enemies.is_empty(), "No enemy for item {item} at {id}");
+                        *count = required.max(*count);
+                    }
+                    assert!(*count >= required, "Task {id} needs {required} of item {item}, got {count}");
+                }
+                // A repeating timed defence continues via the expiry edge.
+                let expires = task.succ_task_id == Some(id) && task.obj_time_limit.is_some();
+                let changes = if expires { &task.fail_qitems } else { &task.succ_qitems };
+                for (&item, &change) in changes {
+                    let count = bag.entry(item).or_default();
+                    *count = count.saturating_add_signed(change);
+                }
+                next = if expires { task.fail_task_id } else { task.succ_task_id };
+            }
+        }
+    }
+
+    #[test]
+    fn mission_routes_have_offers_targets_and_a_way_to_finish() {
+        let tables = tdata_init().unwrap();
+        let data = &tables.xdt_data.mission_data;
+        let tasks = &data.task_definitions;
+        let mut placements = HashMap::<i32, HashSet<u32>>::new();
+        for spawn in &tables.npcs {
+            let map = spawn.map_num.unwrap_or(0);
+            placements.entry(spawn.npc_type).or_default().insert(map);
+            for follower in &spawn.followers {
+                placements.entry(follower.npc_type).or_default().insert(map);
+            }
+        }
+
+        let mut remaining = HashSet::new();
+        for mission in data.mission_definitions.values() {
+            let first = &tasks[&mission.first_task_id];
+            if !matches!(mission.mission_type, MissionType::Nano) {
+                assert!(first.prereq_npc_type.is_some(), "No giver for mission {}", mission.mission_id);
+            }
+            let mut pending = vec![first.task_id];
+            while let Some(id) = pending.pop() {
+                let task = &tasks[&id];
+                assert_eq!(task.mission_id, mission.mission_id, "Cross-mission transition to {id}");
+                if !remaining.insert(id) {
+                    continue;
+                }
+                pending.extend(task.succ_task_id);
+                pending.extend(task.fail_task_id);
+                if let Some(reward) = task.succ_reward {
+                    assert!(data.rewards.contains_key(&reward), "Missing reward {reward} for {id}");
+                }
+                for prerequisite in &task.prereq_completed_mission_ids {
+                    assert!(data.mission_definitions.contains_key(prerequisite), "Missing prerequisite {prerequisite} for {id}");
+                }
+
+                let check = |npc: i32, map: Option<u32>| {
+                    let present = placements.get(&npc).is_some_and(|maps| map.is_none_or(|m| maps.contains(&m)));
+                    assert!(present, "Missing NPC {npc} on map {map:?} for task {id}");
+                };
+                for npc in task.prereq_npc_type.into_iter().chain(task.obj_escort_npc_type) {
+                    check(npc, task.prereq_map_num);
+                }
+                if let Some(npc) = task.obj_npc_type {
+                    let arrival = matches!(task.task_type, TaskType::GotoLocation);
+                    // Leaving these instances triggers InstanceLeft and advances the same step.
+                    let exit = arrival && task.prereq_map_num.is_some()
+                        && task.fail_task_id.is_some() && task.fail_task_id == task.succ_task_id;
+                    if !exit && (id, npc) != (2252, 2378) { // Client-side tutorial location.
+                        let next_map = task.succ_task_id.and_then(|next| tasks[&next].prereq_map_num);
+                        check(npc, task.prereq_map_num.or(if arrival { next_map } else { None }));
+                    }
+                }
+                for &enemy in task.obj_enemies.keys() {
+                    match (id, enemy) {
+                        (2248, 2676) => (), // Client-side tutorial combat.
+                        (2476, 2468) => check(crate::ai::NPC_TYPE_FUSE_STAGE_1, task.prereq_map_num),
+                        _ => check(enemy, task.prereq_map_num),
+                    }
+                }
+            }
+        }
+
+        // Some loops finish on expiry, e.g. the timed defence in Making History.
+        let mut finished = HashSet::new();
+        while !remaining.is_empty() {
+            let before = remaining.len();
+            remaining.retain(|id| {
+                let task = &tasks[id];
+                let success = task.succ_task_id.is_none_or(|next| finished.contains(&next));
+                let timeout = task.obj_time_limit.is_some()
+                    && task.fail_task_id.is_some_and(|next| finished.contains(&next));
+                if success || timeout {
+                    finished.insert(*id);
+                    return false;
+                }
+                true
+            });
+            assert!(remaining.len() < before, "No path to a finish from {remaining:?}");
+        }
+    }
+
+    #[test]
+    fn mini_echo_echo_has_seven_local_spawns_and_two_independent_patrols() {
+        let tables = tdata_init().unwrap();
+        let minis: Vec<_> = tables.npcs.iter()
+            .filter(|spawn| spawn.npc_type == 3169 && spawn.map_num.unwrap_or(0) == 0)
+            .collect();
+        assert_eq!(minis.len(), 9);
+        let mut patrols = HashSet::new();
+        for spawn in minis {
+            let Some(route) = spawn.path_id else { continue };
+            assert!(patrols.insert(route));
+            let mut path = tables.path_data.npc_routes[&route].clone();
+            assert_eq!(path.get_target_pos(), spawn.pos);
+            assert!(path.get_total_length() > 0);
+            for _ in 0..path.get_points().len() {
+                assert!(path.get_speed() > 0);
+                path.advance();
+            }
+            assert!(!path.is_done());
+            assert_eq!(path.get_target_pos(), spawn.pos);
+        }
+        assert_eq!(patrols.len(), 2);
+    }
+
+    #[test]
+    fn mega_echo_crate_uses_the_resolved_retrobution_items_and_relative_weights() {
+        let tables = tdata_init().unwrap();
+        let drops = &tables.drop_data;
+        // Retrobution Boss Drops, expressed in tickets per million before normalization.
+        // https://docs.google.com/spreadsheets/d/1kD-EgDijdjE8mhm3yrW8D7fMWQjS7GdVvbWfP8cRTHM/
+        // The local catalog has no Albedo XLR8 Helmet. Do not substitute the regular one.
+        let groups: &[(i32, &[(i32, i32)])] = &[
+            (25641, &[
+                (3,477), (4,154), (1,446), (2,429), (3,436), (4,243), (1,536), (2,514),
+                (3,520), (5,75), (1,535), (2,513), (3,519), (1,441), (2,424), (3,431),
+                (4,240), (4,247), (4,246), (1,616), (4,194), (4,289),
+            ]),
+            (33333, &[
+                (4,148), (1,425), (2,408), (3,415), (4,169), (2,468), (3,474), (1,484),
+                (6,53), (1,534), (1,615), (4,241),
+            ]),
+            (3484, &[(1,493)]),
+            (2088, &[(4,239), (1,533), (2,512), (3,518)]),
+            (1393, &[(6,185), (1,641), (2,552), (3,555), (0,744)]),
+            (697, &[(6,58), (6,94), (4,107)]),
+        ];
+        let expected: HashMap<_, _> = groups.iter()
+            .flat_map(|(weight, items)| items.iter().map(move |&k| (k, *weight)))
+            .collect();
+        let pool = &drops.item_sets[&drops.crate_data[&1197].ItemSetID];
+        assert!(pool.IgnoreRarity);
+        assert_eq!(pool.ItemReferenceIDs.len(), expected.len());
+        let mut actual = HashMap::new();
+        for id in &pool.ItemReferenceIDs {
+            let item = &drops.item_refs[id];
+            let stats = tables.get_item_stats(item.ItemID as i16, (item.Type as i16).try_into().unwrap()).unwrap();
+            assert_eq!(stats.gender.unwrap_or(0), 0);
+            actual.insert((item.Type, item.ItemID), pool.AlterItemWeightMap[&id.to_string()]);
+        }
+        assert_eq!(actual, expected);
+        for gender in [1, 2] {
+            for (mob, chest) in [(3169, 1196), (3172, 1197), (151, 1188), (3185, 1192), (3173, 1195)] {
+                let reward = tables.get_mob_reward(mob).unwrap();
+                assert_eq!(reward.items, [Item::new(ItemType::Chest, chest)]);
+                let item = tables.get_item_from_crate(chest, gender).unwrap();
+                if mob == 3169 {
+                    assert_eq!(item, Item::new(ItemType::General, 1));
+                } else if mob == 3172 {
+                    assert!(expected.contains_key(&(item.ty as i32, i32::from(item.id))));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unstable_nano_randomly_warps_again_on_every_enterable_map() {
         let tables = tdata_init().unwrap();
         let mut entrances = std::collections::BTreeMap::new();
@@ -2980,13 +3392,16 @@ mod tests {
     }
 
     #[test]
-    fn bundled_guide_shop_reply_uses_placed_shop_id_and_twenty_wire_slots() {
+    fn bundled_guide_shop_reply_uses_placed_shop_id_and_all_stock() {
         let tables = tdata_init().unwrap();
         for (early, later) in [(643, 644), (645, 646), (647, 648), (649, 650)] {
             let early_reply = tables.get_vendor_data(early).unwrap().as_arr().unwrap();
             let later_reply = tables.get_vendor_data(later).unwrap().as_arr().unwrap();
             assert_eq!(early_reply.len(), SIZEOF_VENDOR_TABLE_SLOT as usize);
-            assert!(early_reply.iter().all(|row| row.iVendorID == early));
+            let count = if later == 650 { 37 } else { 36 };
+            assert_eq!(early_reply.len(), 50);
+            assert!(early_reply[..count].iter().all(|row| row.iVendorID == early && row.item.iID > 0));
+            assert!(early_reply[count..].iter().all(|row| row.iVendorID == 0 && row.item.iID == 0));
             for (early_item, later_item) in early_reply.iter().zip(later_reply.iter()) {
                 assert_eq!(early_item.item.iID, later_item.item.iID);
                 assert_eq!(early_item.item.iType, later_item.item.iType);
@@ -3082,6 +3497,62 @@ mod tests {
     #[test]
     fn test_load() {
         tdata_init().expect("Failed to load tabledata");
+    }
+
+    #[test]
+    fn published_skyways_have_flight_paths_and_land_at_the_expected_stops() {
+        let data = tdata_init().unwrap();
+        for (&id, trip) in &data.xdt_data.transportation_data.trip_data {
+            if trip.transportation_type != TransportationType::Wyvern {
+                continue;
+            }
+            let path = data.get_skyway_path(trip.route_number).unwrap();
+            let points = path.get_points();
+            assert!(points.len() >= 2 && points.iter().all(|p| p.speed > 0), "trip {id}");
+        }
+        for (id, from, to) in [
+            (107, 31, 15), (108, 15, 31), (109, 18, 16), (110, 16, 18),
+            (111, 20, 21), (112, 21, 20), (113, 25, 5), (114, 5, 25),
+        ] {
+            let trip = data.get_trip_data(id).unwrap();
+            assert_eq!((trip.start_location, trip.end_location), (from, to));
+            let path = data.get_skyway_path(trip.route_number).unwrap();
+            let points = path.get_points();
+            let origin = data.get_skyway_data(from).unwrap();
+            let destination = data.get_skyway_data(to).unwrap();
+            assert_eq!(trip.npc_id, origin.npc_type);
+            assert!(points[0].pos.distance_to(&origin.pos) < RANGE_INTERACT);
+            assert!(points.last().unwrap().pos.distance_to(&destination.pos) < RANGE_INTERACT);
+        }
+    }
+
+    #[test]
+    fn slider_cruises_at_2000_and_waits_once_at_each_station_including_the_seam() {
+        let mut path = tdata_init().unwrap().get_slider_path();
+        let stops: Vec<_> = path.get_points().iter()
+            .filter(|point| point.stop_ticks > 0).map(|point| point.pos).collect();
+        assert_eq!(stops.len(), 18);
+        let mut pos = stops[0];
+        path.start();
+        let mut peak = 0;
+        for stop in stops.iter().chain(stops.first()) {
+            for _ in 0..10_000 {
+                peak = peak.max(path.get_speed());
+                path.tick(&mut pos);
+                if path.is_waiting() { break; }
+            }
+            assert_eq!(pos, *stop);
+            for _ in 0..16 * SHARD_TICKS_PER_SECOND {
+                assert!(path.is_waiting());
+                assert_eq!(path.get_speed(), 0);
+                path.tick(&mut pos);
+                assert_eq!(pos, *stop);
+            }
+            assert!(!path.is_waiting());
+            path.tick(&mut pos);
+            assert_ne!(pos, *stop);
+        }
+        assert_eq!(peak, 2000);
     }
 
     #[test]

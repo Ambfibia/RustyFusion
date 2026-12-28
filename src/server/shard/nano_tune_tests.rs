@@ -143,14 +143,60 @@ fn free_tuning_resolves_tune_number_to_skill() {
     for (nano, tune_id, skill_id) in [(1, 1, 1), (NANO, TUNE_ACTIVE, 13)] {
         let fm = state.get_player(1).unwrap().get_fusion_matter();
         nano_tune(tune(nano, tune_id, [-1; 10]), &client, &mut state).unwrap();
-        let reply = replies(&mut rx).pop().unwrap();
+        let sent = replies(&mut rx);
+        assert_eq!(sent.len(), 2);
+        let reply = &sent[0];
         assert_eq!(reply.id(), P_FE2CL_REP_NANO_TUNE_SUCC);
         let succ: &sP_FE2CL_REP_NANO_TUNE_SUCC = reply.get().unwrap();
         assert_eq!({ succ.iSkillID }, skill_id);
         assert_eq!({ succ.aiItemSlotNum }, [-1; 10]);
+        assert_eq!(sent[1].id(), P_FE2CL_REP_NANO_EQUIP_SUCC);
+        let equip = sent[1].get::<sP_FE2CL_REP_NANO_EQUIP_SUCC>().unwrap();
+        assert_eq!({ equip.iNanoID }, nano);
+        assert_eq!({ equip.iNanoSlotNum }, if nano == 1 { 0 } else { 1 });
+        assert_eq!({ equip.bNanoDeactive }, 0);
         let player = state.get_player(1).unwrap();
         assert_eq!(player.get_nano(nano).unwrap().selected_skill, Some(skill_id));
         assert_eq!(player.get_fusion_matter(), fm, "first tuning is free");
+    }
+}
+
+#[test]
+fn numbuh_two_fills_the_first_gap_without_replacing_an_active_or_duplicate_nano() {
+    for (before, after) in [
+        ([1, 0, 0], [1, 2, 0]),
+        ([0, 1, 3], [2, 1, 3]),
+        ([1, 0, 3], [1, 2, 3]),
+        ([1, 3, 0], [1, 3, 2]),
+        ([1, 3, NANO], [1, 3, NANO]),
+        ([1, 0, 2], [1, 0, 2]),
+    ] {
+        let (mut state, client, mut rx) = fixture(CN_ACCOUNT_LEVEL__USER as i16);
+        let player = state.get_player_mut(1).unwrap();
+        for id in 1..=3 {
+            player.unlock_nano(id).unwrap();
+        }
+        for (slot, id) in before.into_iter().enumerate() {
+            player.change_nano(slot, (id != 0).then_some(id)).unwrap();
+        }
+        player.tune_nano(1, Some(1)).unwrap();
+        let active = before.iter().position(|&id| id == 1).unwrap();
+        player.activate_nano(active).unwrap();
+        replies(&mut rx);
+        nano_tune(tune(2, 4, [-1; 10]), &client, &mut state).unwrap();
+        let player = state.get_player(1).unwrap();
+        assert_eq!(player.get_nano(2).unwrap().selected_skill, Some(4));
+        assert_eq!(player.get_active_nano_slot(), Some(active));
+        assert_eq!(player.nano_data.as_slots(), after);
+        assert_eq!({ player.get_load_data().aNanoSlots }, after);
+        let sent = replies(&mut rx);
+        assert_eq!(sent[0].id(), P_FE2CL_REP_NANO_TUNE_SUCC);
+        assert_eq!(sent.len(), if before == after { 1 } else { 2 });
+        if before != after {
+            let equip = sent[1].get::<sP_FE2CL_REP_NANO_EQUIP_SUCC>().unwrap();
+            assert_eq!(sent[1].id(), P_FE2CL_REP_NANO_EQUIP_SUCC);
+            assert_eq!(after[equip.iNanoSlotNum as usize], 2);
+        }
     }
 }
 

@@ -611,14 +611,16 @@ mod commands {
     }
 
     pub async fn handle_custom_command<'a>(
-        tokens: Vec<&'a str>,
+        mut tokens: Vec<&'a str>,
         clients: &'a ClientMap<'a>,
         state: &'a mut ShardServerState,
     ) -> FFResult<()> {
         let cmds = AVAILABLE_COMMANDS.get_or_init(init_commands);
 
         let cmd_name = tokens[0];
-        if let Some(cmd) = cmds.get(cmd_name) {
+        if let Some((&name, cmd)) = cmds.get_key_value(cmd_name.to_ascii_lowercase().as_str()) {
+            // Aliases such as ban_i select distinct behavior in the same handler.
+            tokens[0] = name;
             (cmd.handler)(tokens, clients, state).await
         } else {
             send_system_message(
@@ -822,39 +824,26 @@ mod commands {
                 return send_system_message(client, "You do not have permission to ban players");
             }
 
-            let pc_id = match parse_pc_id(tokens[1]) {
-                Ok(Some(pc_id)) => pc_id,
-                Ok(None) => own_pc_id,
-                Err(_) => return send_system_message(client, "Invalid player ID"),
-            };
-
-            if own_pc_id == pc_id {
-                return send_system_message(client, "You cannot ban yourself");
-            }
-
-            let db = db_get();
-
-            let acc_id = if is_ban_i {
-                let Ok(player) = state.get_player(pc_id) else {
+            // Runtime player IDs and persistent account IDs are independent.
+            let (acc_id, kick) = if is_ban_i {
+                let pc_id = match parse_pc_id(tokens[1]) {
+                    Ok(Some(id)) => id,
+                    Ok(None) => own_pc_id,
+                    Err(_) => return send_system_message(client, "Invalid player ID"),
+                };
+                let Some(target) = state.get_player(pc_id).ok().and_then(Entity::get_client) else {
                     return send_system_message(client, &format!("Player {} not found", pc_id));
                 };
-
-                let pc_uid = player.get_uid();
-                let Some(acc) = db.find_account_from_player(pc_uid).await? else {
-                    return send_system_message(
-                        client,
-                        &format!("Account not found for player {}", pc_uid),
-                    );
-                };
-
-                acc.id
+                (target.get_account_id()?, Some((pc_id, target)))
             } else {
                 let Ok(acc_id) = tokens[1].parse::<i64>() else {
                     return send_system_message(client, "Invalid account ID");
                 };
-
-                acc_id
+                (acc_id, None)
             };
+            if acc_id == client.get_account_id()? {
+                return send_system_message(client, "You cannot ban yourself");
+            }
 
             let Ok(duration) = util::get_duration_from_shorthand(tokens[2]) else {
                 return send_system_message(client, "Invalid duration");
@@ -864,15 +853,25 @@ mod commands {
                 return send_system_message(client, "Duration must be non-zero");
             }
 
-            let banned_until = SystemTime::now() + duration;
+            // Both database backends store the expiry as signed Unix seconds.
+            let now = SystemTime::now();
+            let latest = util::get_systime_from_sec(i32::MAX as u64);
+            if duration > latest.duration_since(now).unwrap_or_default() {
+                return send_system_message(client, "Duration too long");
+            }
+            let banned_until = now + duration;
             let ban_reason = if tokens.len() > 3 {
                 tokens[3..].join(" ")
             } else {
                 "No reason given".to_string()
             };
 
+            let db = db_get();
             match db.ban_account(acc_id, banned_until, &ban_reason).await {
-                Ok(()) => {
+                Ok(false) => {
+                    return send_system_message(client, &format!("Account {} not found", acc_id));
+                }
+                Ok(true) => {
                     let ban_msg = format!(
                         "Account {} banned for {}\n\
                     Reason: {}",
@@ -891,22 +890,10 @@ mod commands {
                 }
             }
 
-            if is_ban_i {
-                let banned_player = state.get_player(pc_id)?;
-                let banned_client = banned_player.get_client().unwrap();
-                let pkt = sP_FE2CL_REP_PC_EXIT_SUCC {
-                    iID: pc_id,
-                    iExitCode: EXIT_CODE_REQ_BY_GM as i32,
-                };
-
-                banned_client.send_packet(P_FE2CL_REP_PC_EXIT_SUCC, &pkt);
-                banned_client.disconnect();
-
-                let client = clients.get_sender();
-                log_if_failed(send_system_message(
-                    client,
-                    &format!("{} kicked", banned_player),
-                ));
+            if let Some((pc_id, banned_client)) = kick {
+                let message = format!("{} kicked", state.get_player(pc_id)?);
+                super::super::gm::kick_player(&banned_client, state)?;
+                log_if_failed(send_system_message(client, &message));
             }
 
             Ok(())
@@ -938,7 +925,10 @@ mod commands {
 
             let db = db_get();
             match db.unban_account(acc_id).await {
-                Ok(()) => {
+                Ok(false) => {
+                    send_system_message(client, &format!("Account {} not found", acc_id))
+                }
+                Ok(true) => {
                     let unban_msg = format!("Account {} unbanned", acc_id);
                     log(
                         Severity::Info,
@@ -989,7 +979,9 @@ mod commands {
             };
 
             if let Some(npc_id) = npc_id {
-                let npc = state.get_npc(npc_id).unwrap();
+                let Ok(npc) = state.get_npc(npc_id) else {
+                    return send_system_message(client, &format!("NPC {} not found", npc_id));
+                };
                 match npc.ai.as_ref() {
                     Some(ai_script_name) => send_system_message(
                         client,
@@ -1059,16 +1051,20 @@ mod commands {
             }
 
             if let Some(npc_id) = closest_npc_id {
-                let npc = state.get_npc_mut(npc_id).unwrap();
+                let script = ai_script_name.to_ascii_lowercase();
+                if script != "none" && !scripting_get().lock().has_script(&script) {
+                    return send_system_message(client, &format!("Unknown AI script: {}", script));
+                }
+                let npc = state.get_npc_mut(npc_id)?;
                 send_system_message(
                     client,
                     &format!("Changing AI of {} to {}", npc, ai_script_name),
                 )?;
 
-                npc.ai = match ai_script_name.to_lowercase().as_str() {
-                    "none" => None,
-                    other => Some(other.to_string()),
-                };
+                if npc.ai.as_deref() == Some("follow") && script != "follow" {
+                    npc.loose_follow = None;
+                }
+                npc.ai = (script != "none").then_some(script);
 
                 state
                     .entity_map
@@ -1132,9 +1128,9 @@ mod commands {
 
             if let Some(npc_id) = closest_npc_id {
                 let npc = state.get_npc_mut(npc_id).unwrap();
-                npc.set_follow(EntityID::Player(pc_id));
                 match &npc.ai {
                     None => {
+                        npc.set_follow(EntityID::Player(pc_id));
                         npc.ai = Some("follow".to_string());
                         npc.team = CombatantTeam::Friendly;
                         npc.reset();

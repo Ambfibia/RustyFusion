@@ -239,21 +239,41 @@ mod tests {
             .is_none());
     }
     #[test]
-    fn vendor_purchase_uses_the_same_filtered_twenty_row_page_as_the_catalog() {
+    fn vendor_purchase_uses_the_same_filtered_page_as_the_catalog() {
         let player = Player::default();
         let mut vendor = VendorData::new(651);
-        for id in 1..=20 {
+        for id in 1..=50 {
             let mut rule = item(123.);
             rule.conditions.min_level = 10;
             vendor.insert(VendorItem { sort_number: id as i32, ty: ItemType::Hand, id, native: Some(rule) });
         }
-        vendor.insert(VendorItem { sort_number: 21, ty: ItemType::Hand, id: 99, native: Some(item(321.)) });
+        vendor.insert(VendorItem { sort_number: 51, ty: ItemType::Hand, id: 99, native: Some(item(321.)) });
         let rows = vendor.as_arr_for(Some(&player)).unwrap();
         let id = rows[0].item.iID;
         assert_eq!(id, 99);
         assert_eq!(vendor.price_for(99, ItemType::Hand, &player).unwrap(), 321);
         assert!(vendor.price_for(1, ItemType::Hand, &player).is_err());
     }
+    #[test]
+    fn vendor_last_slot_is_purchasable_but_hidden_overflow_is_not() {
+        let player = Player::default();
+        let mut vendor = VendorData::new(651);
+        for id in 1..=51 {
+            vendor.insert(VendorItem {
+                sort_number: i32::from(id),
+                ty: ItemType::Hand,
+                id,
+                native: Some(item(123.)),
+            });
+        }
+        let rows = vendor.as_arr_for(Some(&player)).unwrap();
+        let last = rows[49].item.iID;
+        assert_eq!(last, 50);
+        assert_eq!(std::mem::size_of_val(&rows), 1200);
+        assert_eq!(vendor.price_for(50, ItemType::Hand, &player).unwrap(), 123);
+        assert!(vendor.price_for(51, ItemType::Hand, &player).is_err());
+    }
+
     #[test]
     fn race_rolls_only_the_awarded_rank_and_zero_chance_does_not_drop() {
         let mut catalog = EconomyCatalog::default();

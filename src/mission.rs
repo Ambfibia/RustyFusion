@@ -86,6 +86,7 @@ pub struct Task {
     pub remaining_enemy_defeats: HashMap<i32, usize>,
     pub fail_time: Option<SystemTime>,
     pub escort_npc_id: Option<i32>,
+    pub(crate) escort_pickup: Option<crate::escort::Pickup>,
     pub completed: bool,
     pub failed: bool,
     pub pending_repair: bool,
@@ -135,6 +136,7 @@ impl From<&TaskDefinition> for Task {
             remaining_enemy_defeats: task_def.obj_enemies.clone(),
             fail_time: task_def.obj_time_limit.map(|d| SystemTime::now() + d),
             escort_npc_id: None,
+            escort_pickup: None,
             completed: false,
             failed: false,
             pending_repair: false,
@@ -162,16 +164,10 @@ impl Default for MissionJournal {
     }
 }
 impl MissionJournal {
-    fn get_task_iter(&self) -> impl Iterator<Item = &Task> {
-        let mut tasks = Vec::new();
-        if let Some(task) = &self.current_nano_mission {
-            tasks.push(task);
-        }
-        if let Some(task) = &self.current_guide_mission {
-            tasks.push(task);
-        }
-        tasks.extend(self.current_world_missions.iter());
-        tasks.into_iter()
+    pub(crate) fn get_task_iter(&self) -> impl Iterator<Item = &Task> {
+        self.current_nano_mission.iter()
+            .chain(&self.current_guide_mission)
+            .chain(&self.current_world_missions)
     }
 
     fn get_task_iter_mut(&mut self) -> impl Iterator<Item = &mut Task> {
@@ -304,8 +300,9 @@ impl MissionJournal {
 
     pub fn check_failed_previous_task(&self, task_def: &TaskDefinition) -> bool {
         for running_task in self.get_task_iter() {
-            let running_task_def = running_task.get_task_def();
-            if running_task_def.fail_task_id == Some(task_def.task_id) && running_task.failed {
+            let retry = running_task.escort_pickup.map(|pickup| pickup.approach_task)
+                .or(running_task.get_task_def().fail_task_id);
+            if running_task.failed && retry == Some(task_def.task_id) {
                 // previous task is failed
                 return true;
             }
@@ -455,7 +452,7 @@ impl MissionJournal {
         Ok(())
     }
 
-    pub fn fail_task(&mut self, task_id: i32) -> FFResult<()> {
+    pub fn fail_task(&mut self, task_id: i32, reason: crate::error::codes::TaskEndErr) -> FFResult<()> {
         let task = self
             .get_task_iter_mut()
             .find(|t| t.get_task_id() == task_id)
@@ -466,6 +463,9 @@ impl MissionJournal {
                 )
             })?;
         task.failed = true;
+        if reason != crate::error::codes::TaskEndErr::EscortFailed {
+            task.escort_pickup = None;
+        }
         Ok(())
     }
 

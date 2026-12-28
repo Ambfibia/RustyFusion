@@ -15,19 +15,21 @@ mod invite_contract_tests {
     use super::*;
     use crate::{
         chunk::{ChunkCoords, InstanceID, TickMode},
-        entity::Player,
-        net::{ClientMetadata, ClientType, FFClient},
+        entity::{Combatant, Player},
+        net::{ClientMessage, ClientMetadata, ClientType, FFClient},
+        server::shard::chat::send_group_freechat_message,
         tabledata::tdata_init,
+        util,
     };
     use std::collections::HashMap;
+    use tokio::sync::mpsc::UnboundedReceiver;
 
-    #[test]
-    fn rejected_targets_do_not_reserve_an_invitation_and_refusal_allows_retry() {
+    fn fixture() -> (ShardServerState, HashMap<usize, FFClient>, Vec<UnboundedReceiver<ClientMessage>>) {
         tdata_init().unwrap();
         let mut state = ShardServerState::default();
         let mut connections = HashMap::new();
         let mut receivers = Vec::new();
-        for id in [1, 2] {
+        for id in [1, 2, 3] {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             receivers.push(rx);
             let client = FFClient::new(tx, ClientMetadata::new(
@@ -41,6 +43,66 @@ mod invite_contract_tests {
             state.entity_map.update(entity, Some(chunk), false);
             connections.insert(id as usize, client);
         }
+        (state, connections, receivers)
+    }
+
+    fn receive(rx: &mut UnboundedReceiver<ClientMessage>, expected: PacketID) -> Packet {
+        let ClientMessage::SendPacket(packet) = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(packet.id(), expected);
+        packet
+    }
+
+    #[test]
+    fn join_and_health_updates_reach_both_sides_and_group_chat_stays_in_the_group() {
+        let (mut state, connections, mut receivers) = fixture();
+        let leader = ClientMap::new(1, &connections);
+        let guest = ClientMap::new(2, &connections);
+        let invite = Packet::new(P_CL2FE_REQ_PC_GROUP_INVITE, &sP_CL2FE_REQ_PC_GROUP_INVITE { iID_To: 2 }).unwrap();
+        pc_group_invite(invite, &leader, &mut state).unwrap();
+        receive(&mut receivers[1], P_FE2CL_PC_GROUP_INVITE);
+        let join = Packet::new(P_CL2FE_REQ_PC_GROUP_JOIN, &sP_CL2FE_REQ_PC_GROUP_JOIN { iID_From: 1 }).unwrap();
+        pc_group_join(join, &guest, &mut state).unwrap();
+
+        let notification = receive(&mut receivers[0], P_FE2CL_PC_GROUP_JOIN);
+        let success = receive(&mut receivers[1], P_FE2CL_PC_GROUP_JOIN_SUCC);
+        assert_eq!(&notification.read_bytes()[4..], &success.read_bytes()[4..]);
+        let joined = notification.get::<sP_FE2CL_PC_GROUP_JOIN>().unwrap();
+        assert_eq!((joined.iID_NewMember, joined.iMemberPCCnt, joined.iMemberNPCCnt), (2, 2, 0));
+
+        state.get_player_mut(1).unwrap().set_hp(321);
+        state.get_player_mut(2).unwrap().set_hp(654);
+        state.tick_groups();
+        for recipient in [1, 2] {
+            let packet = receive(&mut receivers[recipient - 1], P_FE2CL_PC_GROUP_MEMBER_INFO);
+            assert_eq!(packet.read_bytes().len(), 4 + 12 + 2 * 112);
+            let mut rows = PacketReader::new(&packet);
+            let header = rows.get_struct::<sP_FE2CL_PC_GROUP_MEMBER_INFO>().unwrap();
+            assert_eq!((header.iID, header.iMemberPCCnt, header.iMemberNPCCnt), (recipient as i32, 2, 0));
+            for (id, hp) in [(1, 321), (2, 654)] {
+                let row = rows.get_struct::<sPCGroupMemberInfo>().unwrap();
+                assert_eq!((row.iPC_ID, row.iHP, row.iMaxHP), (id, hp, state.get_player(id).unwrap().get_max_hp()));
+            }
+        }
+
+        for (sender, text) in [(&leader, "Привет, группа!"), (&guest, "Ready!")] {
+            let request = Packet::new(P_CL2FE_REQ_SEND_ALL_GROUP_FREECHAT_MESSAGE,
+                &sP_CL2FE_REQ_SEND_ALL_GROUP_FREECHAT_MESSAGE {
+                    szFreeChat: util::encode_utf16(text).unwrap(), iEmoteCode: 0,
+                }).unwrap();
+            send_group_freechat_message(request, sender, &mut state).unwrap();
+            for rx in &mut receivers[..2] {
+                let packet = receive(rx, P_FE2CL_REP_SEND_ALL_GROUP_FREECHAT_MESSAGE_SUCC);
+                let chat = packet.get::<sP_FE2CL_REP_SEND_ALL_GROUP_FREECHAT_MESSAGE_SUCC>().unwrap();
+                assert_eq!(chat.iSendPCID, sender.get_sender().get_player_id().unwrap());
+                assert_eq!(util::parse_utf16(&chat.szFreeChat).unwrap(), text);
+            }
+        }
+        assert!(receivers.iter_mut().all(|rx| rx.try_recv().is_err()));
+    }
+
+    #[test]
+    fn rejected_targets_do_not_reserve_an_invitation_and_refusal_allows_retry() {
+        let (mut state, connections, _receivers) = fixture();
         for target in [i32::MAX, 1] {
             let packet = Packet::new(P_CL2FE_REQ_PC_GROUP_INVITE, &sP_CL2FE_REQ_PC_GROUP_INVITE { iID_To: target }).unwrap();
             assert!(pc_group_invite(packet, &ClientMap::new(1, &connections), &mut state).is_err());
@@ -166,26 +228,31 @@ pub fn pc_group_join(
         group.add_member(EntityID::Player(pc_id))?;
 
         let (pc_group_data, npc_group_data) = group.get_member_data(state);
-        let mut pkt =
-            PacketBuilder::new(P_FE2CL_PC_GROUP_JOIN_SUCC).with(&sP_FE2CL_PC_GROUP_JOIN_SUCC {
+        // Both replies carry the same 0104 roster. Only the joining client
+        // requested a join; existing members receive its notification.
+        let roster = |id| {
+            let mut pkt = PacketBuilder::new(id).with(&sP_FE2CL_PC_GROUP_JOIN_SUCC {
                 iID_NewMember: pc_id,
                 iMemberPCCnt: pc_group_data.len() as i32,
                 iMemberNPCCnt: npc_group_data.len() as i32,
             });
-
-        for pc_data in &pc_group_data {
-            pkt.push(pc_data);
-        }
-        for npc_data in &npc_group_data {
-            pkt.push(npc_data);
-        }
-
-        if let Some(pkt) = log_if_failed(pkt.build()) {
-            for eid in group.get_member_ids() {
-                let entity = state.entity_map.get_entity_raw(*eid).unwrap();
-                if let Some(client) = entity.get_client() {
-                    client.send_payload(pkt.clone());
-                }
+            for pc_data in &pc_group_data {
+                pkt.push(pc_data);
+            }
+            for npc_data in &npc_group_data {
+                pkt.push(npc_data);
+            }
+            pkt.build()
+        };
+        let accepted = roster(P_FE2CL_PC_GROUP_JOIN_SUCC)?;
+        let joined = roster(P_FE2CL_PC_GROUP_JOIN)?;
+        client.send_payload(accepted);
+        for member in &pc_group_data {
+            if member.iPC_ID == pc_id {
+                continue;
+            }
+            if let Some(peer) = state.get_player(member.iPC_ID)?.get_client() {
+                peer.send_payload(joined.clone());
             }
         }
 
@@ -258,56 +325,7 @@ pub fn npc_group_invite(
     if stats.team != crate::enums::CombatantTeam::Friendly || !(stats.service_category == 6 || (stats.ai_type > 0 && stats.ai_type < 11)) || target.hidden || !target.interactable || target.private_owner.is_some() {
         return Err(FFError::build(Severity::Warning, "NPC cannot join a social group".into()));
     }
-    let player = state.get_player_mut(pc_id)?;
-
-    let group_id = player.group_id.unwrap_or(Uuid::new_v4());
-    let mut group = if player.group_id.is_some() {
-        state.groups.get(&group_id).unwrap().clone()
-    } else {
-        log(Severity::Debug, &format!("Creating group {}", group_id));
-        Group::new(EntityID::Player(pc_id))
-    };
-
-    let target_npc_id = pkt.iNPC_ID;
-    let target_npc = state.get_npc_mut(target_npc_id)?;
-    if target_npc.group_id.is_some() {
-        return Err(FFError::build(
-            Severity::Warning,
-            format!("NPC {} is already in a group", target_npc_id),
-        ));
-    }
-    group.add_member(EntityID::NPC(target_npc_id))?;
-
-    let (pc_group_data, npc_group_data) = group.get_member_data(state);
-    let mut pkt = PacketBuilder::new(P_FE2CL_REP_NPC_GROUP_INVITE_SUCC).with(
-        &sP_FE2CL_REP_NPC_GROUP_INVITE_SUCC {
-            iPC_ID: unused!(),
-            iNPC_ID: target_npc_id,
-            iMemberPCCnt: pc_group_data.len() as i32,
-            iMemberNPCCnt: npc_group_data.len() as i32,
-        },
-    );
-
-    for pc_data in &pc_group_data {
-        pkt.push(pc_data);
-    }
-    for npc_data in &npc_group_data {
-        pkt.push(npc_data);
-    }
-
-    if let Some(pkt) = log_if_failed(pkt.build()) {
-        for eid in group.get_member_ids() {
-            let entity = state.entity_map.get_entity_raw(*eid).unwrap();
-            if let Some(client) = entity.get_client() {
-                client.send_payload(pkt.clone());
-            }
-        }
-    }
-
-    state.groups.insert(group_id, group);
-    state.get_player_mut(pc_id).unwrap().group_id = Some(group_id);
-    state.get_npc_mut(target_npc_id).unwrap().group_id = Some(group_id);
-    Ok(())
+    helpers::add_group_npc(state, pc_id, pkt.iNPC_ID)
     })().catch_fail(|| client.send_packet(P_FE2CL_REP_NPC_GROUP_INVITE_FAIL, &sP_FE2CL_REP_NPC_GROUP_INVITE_FAIL { iErrorCode: 1 }))
 }
 

@@ -4,7 +4,7 @@ use uuid::Uuid;
 use crate::{
     chunk::EntityMap,
     defines::RANGE_GROUP_PARTICIPATE,
-    entity::{Combatant, Entity, EntityID, Player, NPC},
+    entity::{Combatant, Entity, EntityID, Group, Player, NPC},
     enums::*,
     error::*,
     net::{
@@ -98,6 +98,64 @@ pub fn broadcast_monkey(pc_id: i32, ride_type: RideType, state: &mut ShardServer
             c.send_packet(P_FE2CL_PC_RIDING, &pkt_monkey);
             c.send_packet(P_FE2CL_NANO_ACTIVE, &pkt_nano_bcast);
         });
+}
+
+/// Admission is checked by the caller: direct invites and mission triggers
+/// have different ranges, but both must publish the same roster.
+pub fn add_group_npc(
+    state: &mut ShardServerState,
+    pc_id: i32,
+    target_npc_id: i32,
+) -> FFResult<()> {
+    let player = state.get_player(pc_id)?;
+
+    let group_id = player.group_id.unwrap_or(Uuid::new_v4());
+    let mut group = if player.group_id.is_some() {
+        state.groups.get(&group_id).unwrap().clone()
+    } else {
+        log(Severity::Debug, &format!("Creating group {}", group_id));
+        Group::new(EntityID::Player(pc_id))
+    };
+
+    let target_npc = state.get_npc(target_npc_id)?;
+    if target_npc.group_id.is_some() {
+        return Err(FFError::build(
+            Severity::Warning,
+            format!("NPC {} is already in a group", target_npc_id),
+        ));
+    }
+    group.add_member(EntityID::NPC(target_npc_id))?;
+
+    let (pc_group_data, npc_group_data) = group.get_member_data(state);
+    let mut pkt = PacketBuilder::new(P_FE2CL_REP_NPC_GROUP_INVITE_SUCC).with(
+        &sP_FE2CL_REP_NPC_GROUP_INVITE_SUCC {
+            iPC_ID: pc_id,
+            iNPC_ID: target_npc_id,
+            iMemberPCCnt: pc_group_data.len() as i32,
+            iMemberNPCCnt: npc_group_data.len() as i32,
+        },
+    );
+
+    for pc_data in &pc_group_data {
+        pkt.push(pc_data);
+    }
+    for npc_data in &npc_group_data {
+        pkt.push(npc_data);
+    }
+
+    if let Some(pkt) = log_if_failed(pkt.build()) {
+        for eid in group.get_member_ids() {
+            let entity = state.entity_map.get_entity_raw(*eid).unwrap();
+            if let Some(client) = entity.get_client() {
+                client.send_payload(pkt.clone());
+            }
+        }
+    }
+
+    state.groups.insert(group_id, group);
+    state.get_player_mut(pc_id).unwrap().group_id = Some(group_id);
+    state.get_npc_mut(target_npc_id).unwrap().group_id = Some(group_id);
+    Ok(())
 }
 
 pub fn remove_group_member(

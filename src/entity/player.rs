@@ -29,7 +29,7 @@ use crate::{
     path::Path,
     skills::{BuffContainer, BuffInstance},
     state::ShardServerState,
-    tabledata::{tdata_get, TripData},
+    tabledata::tdata_get,
     util::{self, clamp, clamp_max, clamp_min, Bitfield},
     Position,
 };
@@ -76,10 +76,10 @@ impl StylePalette {
     const HAIR_COLOR: RangeInclusive<i8> = 1..=54;
     const HEIGHT: RangeInclusive<i8> = 0..=4;
     const SKIN_COLOR: RangeInclusive<i8> = 1..=36;
-    // face and hair styles come from separate, gender-specific sets
-    const MALE_FACE_STYLE: RangeInclusive<i8> = 1..=5;
+    // Retrobution's additional face IDs alternate between the two genders.
+    const MALE_FACE_STYLE: &[i8] = &[1, 2, 3, 4, 5, 11, 13];
     const MALE_HAIR_STYLE: RangeInclusive<i8> = 1..=23;
-    const FEMALE_FACE_STYLE: RangeInclusive<i8> = 6..=10;
+    const FEMALE_FACE_STYLE: &[i8] = &[6, 7, 8, 9, 10, 12, 14];
     const FEMALE_HAIR_STYLE: RangeInclusive<i8> = 25..=45;
 }
 
@@ -193,7 +193,8 @@ impl Default for GuideData {
 
 #[derive(Debug, Clone)]
 pub struct SkywayRideState {
-    trip_data: &'static TripData,
+    fare: u32,
+    turbo: bool,
     path: Path,
     monkey_pos: Position,
     resume_time: SystemTime,
@@ -397,6 +398,8 @@ pub struct Projectile {
     pub instance_id: InstanceID,
     pub effect_area: u32,
     pub target_count: usize,
+    /// The authored reach, independent of the movement tolerance used to validate impacts.
+    pub attack_range: u32,
     pub travel_range: u32,
 }
 impl From<Projectile> for sPCBullet {
@@ -616,6 +619,7 @@ pub struct Player {
     owned_projectiles: HashMap<i8, Projectile>,
     item_skill_ready_at: HashMap<i16, Instant>,
     pub last_weapon_attack: Option<SystemTime>,
+    pub(crate) melee_hits: u8,
     next_projectile_id: i8,
     pub buddy_list_synced: bool,
     buddy_list: BuddyList,
@@ -779,16 +783,6 @@ impl Player {
         self.nano_data.active_slot = None;
     }
 
-    /// Whether the active nano is currently boosted by a gumball.
-    ///
-    /// The boost lives in the Stim Pak condition flag for the nano's own slot,
-    /// which is how the client tracks it too.
-    /// Overrides how long an already-applied buff lasts. Used by E.G.G.s,
-    /// whose duration comes from the egg table rather than the skill table.
-    pub fn override_buff_duration(&mut self, buff_id: BuffID, duration: Duration) -> bool {
-        self.buffs.set_buff_duration(buff_id, duration)
-    }
-
     pub fn item_skill_is_ready(&self, id: i16) -> bool {
         self.item_skill_ready_at.get(&id).is_none_or(|ready| Instant::now() >= *ready)
     }
@@ -800,6 +794,7 @@ impl Player {
         self.buffs.sync_group_auras(desired);
     }
 
+    /// The Stim Pak condition belongs to the active Nano's slot.
     pub fn get_nano_boost(&self) -> bool {
         let Some(slot) = self.nano_data.active_slot else {
             return false;
@@ -1045,7 +1040,14 @@ impl Player {
         (regen_data, regen_data_other)
     }
 
+    // Keep the departure point for persistence until landing. Peers joining
+    // mid-flight need the current Skyway waypoint in their first snapshot.
+    fn visible_position(&self) -> Position {
+        self.skyway_ride.as_ref().map_or(self.position, |ride| ride.monkey_pos)
+    }
+
     pub fn get_group_member_info(&self) -> sPCGroupMemberInfo {
+        let pos = self.visible_position();
         sPCGroupMemberInfo {
             iPC_ID: self.get_player_id(),
             iPCUID: self.uid as u64,
@@ -1058,9 +1060,9 @@ impl Player {
             iMaxHP: self.get_max_hp(),
             iMapType: unused!(),
             iMapNum: self.instance_id.map_num as i32,
-            iX: self.position.x,
-            iY: self.position.y,
-            iZ: self.position.z,
+            iX: pos.x,
+            iY: pos.y,
+            iZ: pos.z,
             bNano: match self.nano_data.active_slot {
                 Some(_) => 1,
                 None => 0,
@@ -1101,6 +1103,7 @@ impl Player {
     }
 
     pub fn get_appearance_data(&self) -> sPCAppearanceData {
+        let pos = self.visible_position();
         sPCAppearanceData {
             iID: self.id.unwrap_or_default(),
             PCStyle: self.get_style(),
@@ -1110,13 +1113,13 @@ impl Player {
             iLv: self.level,
             iHP: self.hp,
             iMapNum: self.get_mapnum() as i32,
-            iX: self.position.x,
-            iY: self.position.y,
-            iZ: self.position.z,
+            iX: pos.x,
+            iY: pos.y,
+            iZ: pos.z,
             iAngle: self.rotation,
             ItemEquip: self.inventory.equipped.map(Option::<Item>::into_proto),
             Nano: self.get_active_nano().into_proto(),
-            eRT: unused!(),
+            eRT: if self.skyway_ride.is_some() { RideType::Wyvern } else { RideType::None } as i32,
         }
     }
 
@@ -1573,13 +1576,22 @@ impl Player {
 
     pub fn set_fusion_matter(&mut self, fusion_matter: u32) -> u32 {
         let player_stats = tdata_get().get_player_stats(self.level).unwrap();
-        let fm_max = if self.perms <= CN_ACCOUNT_LEVEL__DEVELOPER as i16 {
+        // The Nano threshold fills the HUD. Bank further rewards until the
+        // growth mission charges its cost, including across saved sessions.
+        let fm_max = if player_stats.nano_quest_task_id.is_some()
+            || self.perms <= CN_ACCOUNT_LEVEL__DEVELOPER as i16
+        {
             PC_FUSIONMATTER_MAX
         } else {
             player_stats.fm_limit
         };
 
         self.fusion_matter = clamp(fusion_matter, 0, fm_max);
+
+        // The time machine retires Future quests before offering Blossom.
+        if self.level == FUTURE_END_LEVEL && !self.is_future_done() {
+            return self.fusion_matter;
+        }
 
         let level_up_fusion_matter = player_stats.req_fm_nano_create;
         let Some(level_up_task_id) = player_stats.nano_quest_task_id else {
@@ -1741,10 +1753,11 @@ impl Player {
         self.recall_point.filter(|point| point.instance_id == self.instance_id)
     }
 
-    pub fn start_skyway_ride(&mut self, trip_data: &'static TripData, mut path: Path) {
+    pub fn start_skyway_ride(&mut self, mut path: Path, fare: u32, turbo: bool) {
         path.start();
         self.skyway_ride = Some(SkywayRideState {
-            trip_data,
+            fare,
+            turbo,
             path,
             monkey_pos: self.position,
             resume_time: SystemTime::now(),
@@ -1857,33 +1870,27 @@ impl Player {
         state: &mut ShardServerState,
         pc_id: i32,
         time: &SystemTime,
-        mut ride: SkywayRideState,
-    ) -> Option<SkywayRideState> {
+    ) {
+        let player = state.get_player_mut(pc_id).unwrap();
+        let Some(ride) = player.skyway_ride.as_mut() else { return };
         if &ride.resume_time > time {
-            return Some(ride);
+            return;
         }
 
         if ride.path.is_done() {
-            // we're done!
             let final_pos = ride.monkey_pos;
-            let cost = ride.trip_data.cost;
-            let player = state.get_player_mut(pc_id).unwrap();
-            player.set_taros(player.get_taros() - cost);
+            let fare = ride.fare;
+            player.skyway_ride = None;
+            player.set_taros(player.get_taros().saturating_sub(fare));
             player.set_position(final_pos);
             helpers::broadcast_monkey(pc_id, RideType::None, state);
-            return None;
+            return;
         }
 
-        // N.B. the client doesn't treat monkey movement like every other movement.
-        // instead of using the speed value from the packet, it uses the distance between the
-        // current position and the target position. so we can only send move packets once we've
-        // covered about the same distance as the speed.
-        // 100% causes the client to go too fast and pause, but 80% seems to work fine.
-        const SPEED_TO_DISTANCE_FACTOR: f32 = 1.0;
-
-        // tick the path until we've covered the same distance as the speed
-        let speed = ride.path.get_speed() as u32;
-        let distance_to_cover = (speed as f32 * SPEED_TO_DISTANCE_FACTOR) as u32;
+        // Both fares traverse identical segments. Turbo halves the time between
+        // packets, including the last partial segment before dismounting.
+        let segment_start = ride.monkey_pos;
+        let distance_to_cover = ride.path.get_speed() as u32;
         let mut distance = 0;
         while distance < distance_to_cover {
             let old_pos = ride.monkey_pos;
@@ -1894,31 +1901,23 @@ impl Player {
             }
         }
 
-        // update the player's chunk.
-        // We don't actually update their position until they land
-        let player = state.get_player(pc_id).unwrap();
-        let player_eid = player.get_id();
+        ride.resume_time = *time + Duration::from_millis(if ride.turbo { 500 } else { 1000 });
+        let player_eid = EntityID::Player(pc_id);
         let chunk_coords = ChunkCoords::from_pos_inst(ride.monkey_pos, player.instance_id);
-        state
-            .entity_map
-            .update(player_eid, Some(chunk_coords), true);
-
-        // send the move packet
         let pkt = sP_FE2CL_PC_BROOMSTICK_MOVE {
             iPC_ID: pc_id,
             iToX: ride.monkey_pos.x,
             iToY: ride.monkey_pos.y,
             iToZ: ride.monkey_pos.z,
-            iSpeed: unused!(),
+            // Original clients infer a one-second segment when iSpeed is zero.
+            iSpeed: if ride.turbo { segment_start.distance_to(&ride.monkey_pos) as i32 * 2 } else { 0 },
         };
 
+        // PC_NEW emitted by update must see the ride and its new position.
+        state.entity_map.update(player_eid, Some(chunk_coords), true);
         state.entity_map.for_each_around(player_eid, |c| {
             c.send_packet(PacketID::P_FE2CL_PC_BROOMSTICK_MOVE, &pkt)
         });
-
-        // wait for the client to catch up. in theory, takes one second.
-        ride.resume_time = *time + Duration::from_secs(1);
-        Some(ride)
     }
 
     fn check_task_failure(
@@ -1948,6 +1947,11 @@ impl Player {
             }
         }
 
+        // Live NPC IDs do not survive logout. A restored journal cannot
+        // finish a delivery without returning to the pickup first.
+        if task_def.escort_follows_player && task.escort_npc_id.is_none() {
+            return Some(codes::TaskEndErr::EscortFailed);
+        }
         if let Some(escort_npc_id) = task.escort_npc_id {
             if let Ok(escort_npc) = state.get_npc(escort_npc_id) {
                 if task_def.escort_follows_player
@@ -2019,7 +2023,7 @@ impl Player {
                 let player = state.get_player_mut(pc_id).unwrap();
                 player
                     .mission_journal
-                    .fail_task(task.get_task_id())
+                    .fail_task(task.get_task_id(), fail_code)
                     .unwrap();
 
                 // failure qitem changes
@@ -2060,6 +2064,18 @@ impl Player {
                     }
                 }
 
+                // As with a successful branch, publish the selected successor
+                // before the terminal reply. Variant zero means retry at pickup.
+                if fail_code == codes::TaskEndErr::EscortFailed {
+                    if let Some(pickup) = task.escort_pickup {
+                        client.send_packet(P_FE2CL_COMPLETION_BRANCH, &NativeCompletionBranch {
+                            task: task.get_task_id(),
+                            variant: 0,
+                            npc: task_def.obj_escort_npc_type.unwrap(),
+                            next_task: pickup.approach_task,
+                        });
+                    }
+                }
                 let pkt = sP_FE2CL_REP_PC_TASK_END_FAIL {
                     iTaskNum: task.get_task_id(),
                     iErrorCode: fail_code as i32,
@@ -2136,8 +2152,8 @@ impl Player {
             changed |= nano.tick_regen();
         }
 
+        let level = self.get_nano_skill_level();
         if let Some(nano) = self.get_active_nano_mut() {
-            let level = placeholder!(1);
             changed |= nano.tick_wear(level);
         }
 
@@ -2176,10 +2192,7 @@ impl Player {
             return;
         }
 
-        if let Some(ride) = state.get_player_mut(pc_id).unwrap().skyway_ride.take() {
-            let ride = Self::tick_skyway_ride(state, pc_id, time, ride);
-            state.get_player_mut(pc_id).unwrap().skyway_ride = ride;
-        }
+        Self::tick_skyway_ride(state, pc_id, time);
 
         Self::tick_missions(state, pc_id, time);
 
@@ -2216,41 +2229,44 @@ impl Player {
             .get_active_nano()
             .is_some_and(|n| n.get_stamina() == 0)
         {
-            // nano is exhausted.
-            player.deactivate_nano();
-
-            // PC_TICK will handle the clientside deactivation for the owning player,
-            // but we still need to broadcast to other players.
-            let pkt = sP_FE2CL_NANO_ACTIVE {
-                iPC_ID: pc_id,
-                Nano: None.into_proto(),
-                iConditionBitFlag: condition_bit_flag,
-                eCSTB___Add: false as i32,
-            };
-
-            state.entity_map.for_each_around(player_eid, |c| {
-                c.send_packet(P_FE2CL_NANO_ACTIVE, &pkt);
-            });
-
-            transmit = true; // just in case
+            Self::dismiss_exhausted_nano(state, pc_id);
+            transmit = true;
         }
 
         if !transmit {
             return;
         }
 
-        let player = state.get_player(pc_id).unwrap(); // re-borrow
+        state.get_player(pc_id).unwrap().send_status_tick();
+    }
+
+    pub(crate) fn dismiss_exhausted_nano(state: &mut ShardServerState, pc_id: i32) {
+        let player = state.get_player_mut(pc_id).unwrap();
+        player.deactivate_nano();
+        // Observers track the active model through NANO_ACTIVE, including
+        // movement powers which do not send a Nano skill result.
+        let pkt = sP_FE2CL_NANO_ACTIVE {
+            iPC_ID: pc_id,
+            Nano: None.into_proto(),
+            iConditionBitFlag: player.get_condition_bit_flag(),
+            eCSTB___Add: false as i32,
+        };
+        state.entity_map.for_each_around(EntityID::Player(pc_id), |c| {
+            c.send_packet(P_FE2CL_NANO_ACTIVE, &pkt);
+        });
+    }
+
+    pub(crate) fn send_status_tick(&self) {
         let pkt = sP_FE2CL_REP_PC_TICK {
-            iHP: player.hp,
-            aNano: player.nano_data.as_carried(),
-            iBatteryN: player.nano_potions as i32,
+            iHP: self.hp,
+            aNano: self.nano_data.as_carried(),
+            iBatteryN: self.nano_potions as i32,
             bResetMissionFlag: unused!(),
         };
 
-        player
-            .get_client()
-            .unwrap()
-            .send_packet(P_FE2CL_REP_PC_TICK, &pkt);
+        if let Some(client) = self.get_client() {
+            client.send_packet(P_FE2CL_REP_PC_TICK, &pkt);
+        }
     }
 }
 impl Combatant for Player {
@@ -2289,8 +2305,10 @@ impl Combatant for Player {
     fn get_aggro_factor(&self) -> f32 {
         if self.invisible {
             0.0
+        } else if self.has_buff(BuffID::UpStealth, None) {
+            // OpenFusion MobAI reduces sight range during acquisition only.
+            1.0 / 3.0
         } else {
-            // TODO check for sneak or active IZ race
             1.0
         }
     }
@@ -2377,6 +2395,7 @@ impl Combatant for Player {
 
     fn reset(&mut self) {
         self.target = None;
+        self.melee_hits = 0;
         self.last_attacked_by = None;
         self.last_heal_time = Some(SystemTime::now());
     }

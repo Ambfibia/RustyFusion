@@ -109,6 +109,28 @@ fn leech_serializes_capped_caster_heal_and_target_damage_in_exact_native_order()
 }
 
 #[test]
+fn drain_keeps_two_mob_ticks_per_hit_on_the_shard_clock() {
+    tdata_init().unwrap();
+    let start = Instant::now();
+    for skill in [10, 34, 37, 56, 93, 97, 198, 220, 272] {
+        let data = tdata_get().get_skill(skill).unwrap();
+        for (level, expected) in [(0, 18), (3, 23)] {
+            let mut stack = BuffStack::new(data.make_buff_instance(BuffType::Nano, level).unwrap());
+            let mut effects = Vec::new();
+            let duration = data.durations[level].unwrap();
+            let step = Duration::from_millis(1000 / SHARD_TICKS_PER_SECOND as u64);
+            let mut elapsed = Duration::ZERO;
+            while elapsed < duration {
+                stack.tick_effects(BuffID::BoundingBall, EntityID::NPC(10), &mut effects, start + elapsed);
+                assert_eq!(effects.len() as u128, 1 + elapsed.as_millis() / 400);
+                elapsed += step;
+            }
+            assert_eq!(effects.len(), expected, "Drain skill {skill}, level {level}");
+        }
+    }
+}
+
+#[test]
 fn bounding_ball_queues_each_npc_drain_and_broadcasts_authoritative_hp() {
     use crate::net::{ClientMessage, ClientMetadata, ClientType, FFClient};
 
@@ -137,6 +159,7 @@ fn bounding_ball_queues_each_npc_drain_and_broadcasts_authoritative_hp() {
     let max_hp = state.get_npc(10).unwrap().get_max_hp();
     for id in [10, 11] {
         assert!(state.get_npc(id).unwrap().has_buff(BuffID::BoundingBall, None));
+        assert_eq!(state.get_npc(id).unwrap().get_target(), Some(source));
         NPC::tick(&mut state, id);
         assert_eq!(state.get_npc(id).unwrap().get_hp(), max_hp);
     }
@@ -149,7 +172,9 @@ fn bounding_ball_queues_each_npc_drain_and_broadcasts_authoritative_hp() {
 
     state.tick_entities(std::time::SystemTime::now());
     assert!(state.pending_buff_effects.is_empty());
-    let loss = max_hp * 2 / 100;
+    // Caterplugs have 586 HP. Buffs::tickDrain combines two truncated 1% hits.
+    assert_eq!(max_hp, 586);
+    let loss = 10;
     for id in [10, 11] {
         let npc = state.get_npc(id).unwrap();
         assert_eq!(npc.get_hp(), max_hp - loss);

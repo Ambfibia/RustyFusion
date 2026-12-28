@@ -331,6 +331,17 @@ pub fn nano_tune(pkt: Packet, client: &FFClient, state: &mut ShardServerState) -
             player_working.deactivate_nano();
         }
         player_working.tune_nano(pkt.iNanoID, Some(skill_id))?;
+        // First tuning completes acquisition even away from a station. Commit
+        // skill and slot together without displacing or summoning a companion.
+        let slots = player_working.nano_data.as_slots();
+        let carry_slot = if free && !slots.contains(&pkt.iNanoID) {
+            slots.iter().position(|&id| id == 0)
+        } else {
+            None
+        };
+        if let Some(slot) = carry_slot {
+            player_working.change_nano(slot, Some(pkt.iNanoID))?;
+        }
         let player = state.get_player_mut(pc_id)?;
         *player = player_working; // commit changes
 
@@ -366,6 +377,16 @@ pub fn nano_tune(pkt: Packet, client: &FFClient, state: &mut ShardServerState) -
         };
 
         client.send_packet(P_FE2CL_REP_NANO_TUNE_SUCC, &resp);
+        if let Some(slot) = carry_slot {
+            client.send_packet(
+                P_FE2CL_REP_NANO_EQUIP_SUCC,
+                &sP_FE2CL_REP_NANO_EQUIP_SUCC {
+                    iNanoID: pkt.iNanoID,
+                    iNanoSlotNum: slot as i16,
+                    bNanoDeactive: 0,
+                },
+            );
+        }
         Ok(())
     })()
     .catch_fail(|| {
