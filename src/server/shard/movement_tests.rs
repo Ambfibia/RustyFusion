@@ -45,6 +45,61 @@ fn packets(rx: &mut UnboundedReceiver<ClientMessage>) -> Vec<Packet> {
 }
 
 #[test]
+fn mounting_recalls_the_active_nano_only_after_vehicle_validation() {
+    use crate::item::Item;
+
+    let buff = tdata_init().unwrap().get_skill(4).unwrap().get_buff_id().unwrap();
+    let mut state = ShardServerState::default();
+    state.entity_map = EntityMap::default();
+    let pos = Position::new(32 * CHUNK_SIZE as i32, 32 * CHUNK_SIZE as i32, 0);
+    let (owner, mut rx) = place_player(&mut state, 1, pos);
+    let (peer, mut peer_rx) = place_player(&mut state, 2, pos);
+    let connections = HashMap::from([(1, owner), (2, peer)]);
+    let sender = ClientMap::new(1, &connections);
+    let player = state.get_player_mut(1).unwrap();
+    player.unlock_nano(42).unwrap();
+    player.tune_nano(42, Some(4)).unwrap();
+    player.change_nano(0, Some(42)).unwrap();
+    assert!(player.activate_nano(0).unwrap());
+    packets(&mut rx);
+    packets(&mut peer_rx);
+
+    assert!(pc_vehicle_on(&sender, &mut state).is_err());
+    let player = state.get_player_mut(1).unwrap();
+    assert_eq!(player.get_active_nano_slot(), Some(0));
+    assert!(player.has_buff(buff, Some(BuffType::Nano)));
+    assert_eq!(packets(&mut rx)[0].id(), P_FE2CL_PC_VEHICLE_ON_FAIL);
+    assert!(packets(&mut peer_rx).is_empty());
+
+    player
+        .set_item(
+            ItemLocation::Equip,
+            EQUIP_SLOT_VEHICLE as usize,
+            Some(Item::new(ItemType::Vehicle, ID_KND_HOVERBOARD)),
+        )
+        .unwrap();
+    pc_vehicle_on(&sender, &mut state).unwrap();
+    let player = state.get_player(1).unwrap();
+    assert!(player.vehicle_speed.is_some());
+    assert_eq!(player.get_active_nano_slot(), None);
+    assert_eq!(player.get_equipped_nano_id(0), Some(42));
+    assert!(!player.has_buff(buff, Some(BuffType::Nano)));
+    let owner = packets(&mut rx);
+    assert_eq!(owner[0].id(), P_FE2CL_REP_NANO_ACTIVE_SUCC);
+    let ack = owner[0].get::<sP_FE2CL_REP_NANO_ACTIVE_SUCC>().unwrap();
+    assert_eq!({ ack.iActiveNanoSlotNum }, NANO_SLOT_NONE);
+    assert_eq!(owner.last().unwrap().id(), P_FE2CL_PC_VEHICLE_ON_SUCC);
+    let observed = packets(&mut peer_rx);
+    assert_eq!(
+        observed.iter().map(Packet::id).collect::<Vec<_>>(),
+        [P_FE2CL_NANO_ACTIVE, P_FE2CL_PC_STATE_CHANGE]
+    );
+    let recall = observed[0].get::<sP_FE2CL_NANO_ACTIVE>().unwrap();
+    assert_eq!({ recall.Nano.iID }, 0);
+    assert_eq!({ recall.iConditionBitFlag }, player.get_condition_bit_flag());
+}
+
+#[test]
 fn slider_keeps_a_rider_in_view_across_the_whole_circuit() {
     use crate::entity::Slider;
 

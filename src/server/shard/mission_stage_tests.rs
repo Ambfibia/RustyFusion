@@ -156,6 +156,31 @@ fn mission_stage_branch_routes_are_private_and_resettable() {
         next["m_iSUReward"] = json!(0);
         rows.push(next);
     }
+    // Give the isolated table one row past every extension limit and enough
+    // technical missions to exercise two PC_LOAD continuation frames.
+    let used: HashSet<_> = rows.iter().filter_map(|row| row["m_iHMissionID"].as_i64()).collect();
+    let mut free = (1..=2048).rev().filter(|n| !used.contains(n));
+    let mut next = id + 3;
+    for (kind, count) in [(4, 13), (5, 5), (6, 5), (7, 80)] {
+        for _ in 0..count {
+            let mut row = rows.last().unwrap().clone();
+            row["m_iHTaskID"] = json!(next);
+            row["m_iHMissionID"] = json!(free.next().unwrap());
+            row["m_iHMissionType"] = json!(kind);
+            rows.push(row);
+            next += 1;
+        }
+    }
+    // A technical stage grows an existing stack and then exchanges it. The next
+    // stage owns the new item for the cancellation check.
+    let technical = rows.len() - 80;
+    rows[technical]["m_iSTItemID"][0] = json!(1);
+    rows[technical]["m_iSTItemNumNeeded"][0] = json!(1);
+    rows[technical]["m_iSUItem"][0] = json!(1);
+    rows[technical]["m_iSUInstancename"][0] = json!(-2);
+    rows[technical]["m_iSUItem"][1] = json!(101);
+    rows[technical]["m_iSUInstancename"][1] = json!(1);
+    rows[technical + 1]["m_iDelItemID"] = json!([101, 0, 0, 0]);
     std::fs::write(root.join("xdt.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
@@ -202,6 +227,7 @@ fn run(root: PathBuf) {
             }),
         ),
     );
+    check_extended_journal(id + 3, &client, &mut rx);
     let mut player = Player::new(1, 0);
     player.set_player_id(1);
     player.set_client(client.clone());
@@ -399,7 +425,103 @@ fn run(root: PathBuf) {
     state.get_player_mut(1).unwrap().set_level(2).unwrap();
     super::npc::ambient_bark(background(), clients.get(&1).unwrap(), &mut state).unwrap();
     assert_eq!(speech_replies(&mut rx), vec![(1, 1000778)]);
+
+    let technical = id + 3 + 13 + 5 + 5;
+    let player = state.get_player_mut(1).unwrap();
+    let capacity = player.get_free_slots(crate::enums::ItemLocation::QInven);
+    for item in 1..=capacity {
+        player.set_quest_item_count(item as i16, 1).unwrap();
+    }
+    let start = |task| sP_CL2FE_REQ_PC_TASK_START {
+        iTaskNum: task,
+        iNPC_ID: 900001,
+        iEscortNPC_ID: 0,
+    };
+    let client = clients.get(&1).unwrap();
+    for task in id + 3..id + 13 {
+        super::mission::start_requested_task(&start(task), client, &mut state, false).unwrap();
+    }
+    for task in [technical, technical + 1] {
+        super::mission::start_requested_task(&start(task), client, &mut state, false).unwrap();
+    }
+    let player = state.get_player_mut(1).unwrap();
+    assert_eq!(player.get_quest_item_count(1), 2);
+    let mid = tdata_get().get_task_definition(technical).unwrap().mission_id;
+    assert!(player.mission_journal.set_active_mission_id(mid).is_err());
+    let end = Packet::new(P_CL2FE_REQ_PC_TASK_END, &sP_CL2FE_REQ_PC_TASK_END {
+        iTaskNum: technical, iNPC_ID: 900001, iBox1Choice: 0, iBox2Choice: 0, iEscortNPC_ID: 0,
+    }).unwrap();
+    super::mission::task_end(end, &ClientMap::new(1, &clients), &mut state).unwrap();
+    let player = state.get_player(1).unwrap();
+    assert!(player.mission_journal.is_mission_completed(mid).unwrap());
+    assert_eq!(player.get_quest_item_count(1), 0);
+    assert_eq!(player.get_quest_item_count(101), 1);
+    let cancel = Packet::new(P_CL2FE_REQ_PC_TASK_STOP, &sP_CL2FE_REQ_PC_TASK_STOP {
+        iTaskNum: technical + 1,
+    }).unwrap();
+    super::mission::task_stop(cancel, client, &mut state).unwrap();
+    let player = state.get_player(1).unwrap();
+    assert_eq!(player.get_quest_item_count(101), 0);
+    let cancelled = tdata_get().get_task_definition(technical + 1).unwrap().mission_id;
+    assert!(!player.mission_journal.is_mission_completed(cancelled).unwrap());
+    assert_eq!(player.mission_journal.overflow_quests().count(), 7);
+    let mut replies = Vec::new();
+    while let Ok(ClientMessage::SendPacket(packet)) = rx.try_recv() {
+        replies.push(packet.id());
+    }
+    assert!(replies.ends_with(&[
+        P_FE2CL_REP_REWARD_ITEM, P_FE2CL_REP_PC_TASK_END_SUCC,
+        P_FE2CL_REP_PC_ITEM_DELETE_SUCC, P_FE2CL_REP_PC_TASK_STOP_SUCC,
+    ]));
 }
+fn check_extended_journal(
+    first: i32,
+    client: &FFClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMessage>,
+) {
+    let mut player = Player::new(2, 0);
+    let journal = &mut player.mission_journal;
+    let mut next = first;
+    let mut selected = 0;
+    for (count, allowed) in [(13, 12), (5, 4), (5, 4), (80, 80)] {
+        for n in 0..count {
+            let task = tdata_get().get_task_definition(next).unwrap();
+            assert_eq!(journal.start_task(task.into(), 1).unwrap(), n < allowed);
+            if n == 11 && count == 13 {
+                selected = task.mission_id;
+            }
+            next += 1;
+        }
+    }
+    assert_eq!(journal.set_active_mission_id(selected).unwrap(), 17);
+    journal.remove_task(first).unwrap();
+    assert_eq!(journal.get_active_mission_id(), Some(selected));
+    assert!(journal.start_task(tdata_get().get_task_definition(first).unwrap().into(), 1).unwrap());
+
+    #[cfg(feature = "sqlite")]
+    let player = tokio::runtime::Runtime::new().unwrap()
+        .block_on(crate::database::native_stage_persistence_tests::round_trip(&player));
+    let journal = &player.mission_journal;
+    assert_eq!(journal.get_active_mission_id(), Some(selected));
+    assert_eq!(journal.get_current_task_ids().len(), 100);
+    let mut ids: Vec<_> = journal.get_running_quests().iter()
+        .map(|row| row.m_aCurrTaskID).filter(|id| *id != 0).collect();
+    assert_eq!(ids.len(), 3);
+    super::pc::send_mission_pages(client, &player).unwrap();
+    for (offset, count) in [(9, 64), (73, 33)] {
+        let ClientMessage::SendPacket(packet) = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(packet.id(), P_FE2CL_MISSION_PAGE);
+        assert_eq!(packet.read_bytes().len(), 12 + count * 52);
+        let mut reader = PacketReader::new(&packet);
+        let header = reader.get_struct::<NativeMissionPage>().unwrap();
+        assert_eq!((header.offset, header.count), (offset, count as i32));
+        for _ in 0..count {
+            ids.push(reader.get_struct::<sRunningQuest>().unwrap().m_aCurrTaskID);
+        }
+    }
+    assert_eq!(ids, journal.get_current_task_ids());
+}
+
 fn speech_replies(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMessage>) -> Vec<(i32, i32)> {
     let mut replies = Vec::new();
     while let Ok(ClientMessage::SendPacket(packet)) = rx.try_recv() {

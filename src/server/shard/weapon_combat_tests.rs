@@ -67,11 +67,30 @@ fn missed_shot_respects_weapon_cooldown_without_hitting_or_spending_battery() {
     assert_eq!(state.get_player(1).unwrap().get_weapon_boosts(), 1000);
     assert_eq!(state.get_player(1).unwrap().melee_hits, 0);
     assert!(packets(&mut rx).is_empty());
-    for weapon in [None, Some(781), Some(22)] {
+    for weapon in [Some(781), Some(22)] {
         let (mut state, connections, _rx) = fixture(weapon, false);
         assert!(pc_attack_npcs(miss.clone(), &ClientMap::new(1, &connections), &mut state, now).is_err());
         assert!(state.get_player(1).unwrap().last_weapon_attack.is_none());
     }
+}
+
+#[test]
+fn bare_hands_allow_a_miss_and_one_target_after_one_second() {
+    let (mut state, connections, mut rx) = fixture(None, false);
+    let clients = ClientMap::new(1, &connections);
+    let now = SystemTime::now();
+    let before = hp(&state, 10);
+    pc_attack_npcs(packet(P_CL2FE_REQ_PC_ATTACK_NPCs, [0]), &clients, &mut state, now).unwrap();
+    let swing = packet(P_CL2FE_REQ_PC_ATTACK_NPCs, [1, 10]);
+    let ready = now + Duration::from_secs(1);
+    assert!(pc_attack_npcs(swing.clone(), &clients, &mut state, ready - Duration::from_millis(1)).is_err());
+    let multiple = packet(P_CL2FE_REQ_PC_ATTACK_NPCs, [2, 10, 11]);
+    assert!(pc_attack_npcs(multiple, &clients, &mut state, ready).is_err());
+    assert_eq!(hp(&state, 10), before);
+    assert_eq!(state.get_player(1).unwrap().get_weapon_boosts(), 1000);
+    pc_attack_npcs(swing, &clients, &mut state, ready).unwrap();
+    assert_eq!(attack_results(&mut rx).len(), 1);
+    assert!(hp(&state, 10) < before);
 }
 
 #[test]

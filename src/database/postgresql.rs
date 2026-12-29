@@ -404,20 +404,18 @@ impl PostgresDatabase {
         }
 
         Self::exec(client, "clear_running_quests", &[&pc_uid]).await?;
-        for task in player.mission_journal.get_running_quests() {
-            if task.m_aCurrTaskID == 0 {
-                continue;
-            }
+        for task in player.mission_journal.get_task_iter() {
+            let counts = task.get_remaining_enemy_defeats();
 
             client
                 .execute(
                     &save_running_quest,
                     &[
                         &pc_uid,
-                        &(task.m_aCurrTaskID as Int),
-                        &(task.m_aKillNPCCount[0] as Int),
-                        &(task.m_aKillNPCCount[1] as Int),
-                        &(task.m_aKillNPCCount[2] as Int),
+                        &(task.get_task_id() as Int),
+                        &(counts[0] as Int),
+                        &(counts[1] as Int),
+                        &(counts[2] as Int),
                     ],
                 )
                 .await?;

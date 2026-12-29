@@ -149,7 +149,7 @@ fn commit_weapon_attack(
     weapon_available(player, delay, received_at)?;
     // A missed swing/shot has no result records. Relay the ordinary 0104
     // animation to observers without changing HP, battery, combo or combat mode.
-    if !chars && targets.is_empty() && player.get_equipped()[EQUIP_SLOT_HAND as usize].is_some() {
+    if !chars && targets.is_empty() {
         state.get_player_mut(pc_id)?.last_weapon_attack = Some(received_at);
         let miss = sP_FE2CL_PC_ATTACK_NPCs { iPC_ID: pc_id, iNPCCnt: 0 };
         state.entity_map.for_each_around(EntityID::Player(pc_id), |client| {

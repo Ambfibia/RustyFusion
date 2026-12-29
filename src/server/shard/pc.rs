@@ -206,12 +206,32 @@ pub async fn pc_enter(
     clients
         .get_sender()
         .send_packet(P_FE2CL_REP_PC_ENTER_SUCC, &resp);
+    send_mission_pages(client, state.get_player(pc_id)?)?;
     crate::mission_stage::resume_branches(clients.get_sender(),state.get_player(pc_id)?);
 
     // ...and the contents afterwards, while the client is loading
     let player = state.get_player(pc_id)?;
     send_nano_book(clients.get_sender(), player, false);
 
+    Ok(())
+}
+
+/// Only send rows beyond the 0104 PC_LOAD prefix, before any pending branch acknowledgements.
+pub(super) fn send_mission_pages(client: &FFClient, player: &Player) -> FFResult<()> {
+    // At most 4 + 8 + 64 * 52 bytes per frame.
+    const PAGE_SIZE: usize = 64;
+    let rows: Vec<_> = player.mission_journal.overflow_quests().collect();
+    for (index, page) in rows.chunks(PAGE_SIZE).enumerate() {
+        let header = NativeMissionPage {
+            offset: SIZEOF_RQUEST_SLOT as i32 + (index * PAGE_SIZE) as i32,
+            count: page.len() as i32,
+        };
+        let mut packet = PacketBuilder::new(P_FE2CL_MISSION_PAGE).with(&header);
+        for row in page {
+            packet.push(row);
+        }
+        client.send_payload(packet.build()?);
+    }
     Ok(())
 }
 
@@ -299,6 +319,7 @@ pub fn pc_loading_complete(
     state.entity_map.update(player.get_id(), Some(chunk), true);
     let client = clients.get_sender();
     client.send_packet(P_FE2CL_REP_PC_LOADING_COMPLETE_SUCC, &resp);
+    state.entity_map.editor.sync_missions(client)?;
 
     // map info sync
     if map_num != ID_OVERWORLD {
@@ -557,7 +578,12 @@ pub fn pc_vehicle_on(clients: &ClientMap, state: &mut ShardServerState) -> FFRes
             panic_log(&format!("Vehicle has no speed: {:?}", vehicle));
         }
 
-        helpers::broadcast_state(pc_id, player.get_state_bit_flag(), state);
+        let flags = player.get_state_bit_flag();
+        if player.get_active_nano_slot().is_some() {
+            player.deactivate_nano();
+            super::nano::notify_recall(client, pc_id, player.get_condition_bit_flag(), state);
+        }
+        helpers::broadcast_state(pc_id, flags, state);
 
         let resp = sP_FE2CL_PC_VEHICLE_ON_SUCC::default();
         client.send_packet(P_FE2CL_PC_VEHICLE_ON_SUCC, &resp);

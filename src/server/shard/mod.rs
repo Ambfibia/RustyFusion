@@ -34,6 +34,7 @@ mod nano_attack_tests;
 mod egg;
 mod email;
 mod gm;
+pub(crate) mod editor;
 #[cfg(test)]
 mod nano_acquisition_tests;
 mod group;
@@ -190,6 +191,7 @@ pub fn handle_packet<'a>(
             P_CL2FE_REQ_PC_MISSION_COMPLETE => {
                 gm::gm_pc_mission_complete(pkt, clients.get_sender(), state)
             }
+            P_CL2FE_WORLD_EDIT => editor::handle(pkt, clients.get_sender(), state),
             P_CL2FE_REQ_NPC_SUMMON => gm::gm_npc_summon(pkt, &clients, state),
             P_CL2FE_REQ_NPC_GROUP_SUMMON => gm::gm_npc_group_summon(pkt, &clients, state),
             P_CL2FE_REQ_NPC_UNSUMMON => gm::gm_npc_unsummon(pkt, &clients, state),

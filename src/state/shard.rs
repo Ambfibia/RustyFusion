@@ -140,6 +140,7 @@ impl Default for ShardServerState {
                 &format!("Spawned {} sliders", sliders_spawned),
             );
         }
+        crate::server::shard::editor::restore(&mut state);
         state
     }
 }

@@ -14,7 +14,7 @@ use crate::{
     tabledata::tdata_init,
 };
 
-fn fixture() -> (
+pub(super) fn fixture() -> (
     ShardServerState,
     HashMap<usize, FFClient>,
     tokio::sync::mpsc::UnboundedReceiver<ClientMessage>,

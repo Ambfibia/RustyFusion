@@ -147,14 +147,15 @@ fn creation_style_validates_the_face_set_and_eye_palette_for_each_gender() {
                 1 => matches!(face, 1..=5 | 11 | 13),
                 _ => matches!(face, 6..=10 | 12 | 14),
             };
-            for eye in 0..=11 {
+            for eye in (0..=11).chain([54, 55, 126, 127]) {
                 request.PCStyle.iEyeColor = eye;
                 let packet = Packet::new(P_CL2LS_REQ_CHAR_CREATE, &request).unwrap();
                 let decoded = packet.get::<sP_CL2LS_REQ_CHAR_CREATE>().unwrap();
                 let result = PlayerStyle::try_from(decoded.PCStyle);
                 assert_eq!(
                     result.ok().map(|s| (s.face_style, s.eye_color)),
-                    (allowed && (1..=10).contains(&eye)).then_some((face, eye)),
+                    (allowed && ((1..=10).contains(&eye)
+                        || (face < 13 && (55..=126).contains(&eye)))).then_some((face, eye)),
                     "gender {gender}, face {face}, eye {eye}"
                 );
             }

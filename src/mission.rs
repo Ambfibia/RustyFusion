@@ -6,7 +6,7 @@ use std::{
 use crate::{
     defines::{SIZEOF_QUESTFLAG_NUMBER, SIZEOF_RQUEST_SLOT},
     enums::*,
-    error::{log, panic_log, FFError, FFResult, Severity},
+    error::{log, FFError, FFResult, Severity},
     net::packet::sRunningQuest,
     tabledata::tdata_get,
     util::Bitfield,
@@ -117,6 +117,21 @@ impl Task {
         counts
     }
 
+    fn running_quest(&self) -> sRunningQuest {
+        let task = self.get_task_def();
+        let mut row = sRunningQuest::default();
+        row.m_aCurrTaskID = self.task_id;
+        for (i, &npc_id) in task.obj_enemy_id_ordering.iter().enumerate() {
+            row.m_aKillNPCID[i] = npc_id;
+            row.m_aKillNPCCount[i] = self.remaining_enemy_defeats[&npc_id] as i32;
+        }
+        for (i, (&item_id, &count)) in task.obj_qitems.iter().enumerate() {
+            row.m_aNeededItemID[i] = item_id as i32;
+            row.m_aNeededItemCount[i] = count as i32;
+        }
+        row
+    }
+
     pub fn set_remaining_enemy_defeats(&mut self, counts: [usize; 3]) {
         let task_def = self.get_task_def();
         let enemy_types = task_def.obj_enemy_id_ordering.as_slice();
@@ -149,6 +164,7 @@ pub struct MissionJournal {
     current_nano_mission: Option<Task>,
     current_guide_mission: Option<Task>,
     current_world_missions: Vec<Task>,
+    extended_missions: Vec<Task>,
     active_mission_slot: Option<usize>,
     pub completed_mission_flags: Bitfield<i64>,
 }
@@ -158,6 +174,7 @@ impl Default for MissionJournal {
             current_nano_mission: None,
             current_guide_mission: None,
             current_world_missions: Vec::new(),
+            extended_missions: Vec::new(),
             active_mission_slot: None,
             completed_mission_flags: Bitfield::new(SIZEOF_QUESTFLAG_NUMBER as usize),
         }
@@ -168,18 +185,18 @@ impl MissionJournal {
         self.current_nano_mission.iter()
             .chain(&self.current_guide_mission)
             .chain(&self.current_world_missions)
+            .chain(&self.extended_missions)
     }
 
     fn get_task_iter_mut(&mut self) -> impl Iterator<Item = &mut Task> {
-        let mut tasks = Vec::new();
-        if let Some(task) = &mut self.current_nano_mission {
-            tasks.push(task);
-        }
-        if let Some(task) = &mut self.current_guide_mission {
-            tasks.push(task);
-        }
-        tasks.extend(self.current_world_missions.iter_mut());
-        tasks.into_iter()
+        self.current_nano_mission.iter_mut()
+            .chain(&mut self.current_guide_mission)
+            .chain(&mut self.current_world_missions)
+            .chain(&mut self.extended_missions)
+    }
+
+    fn task_slots(&self) -> std::ops::Range<usize> {
+        0..6 + self.extended_missions.len()
     }
 
     fn get_current_task_by_idx(&self, idx: usize) -> Option<&Task> {
@@ -187,7 +204,7 @@ impl MissionJournal {
             0 => self.current_nano_mission.as_ref(),
             1 => self.current_guide_mission.as_ref(),
             2..=5 => self.current_world_missions.get(idx - 2),
-            _ => panic_log("Invalid mission slot index"),
+            _ => self.extended_missions.get(idx - 6),
         }
     }
 
@@ -196,23 +213,14 @@ impl MissionJournal {
     }
 
     pub fn get_running_quests(&self) -> [sRunningQuest; SIZEOF_RQUEST_SLOT as usize] {
-        let mut running_quests = [sRunningQuest::default(); SIZEOF_RQUEST_SLOT as usize];
-        for (i, quest) in running_quests.iter_mut().enumerate().take(6) {
-            let task = self.get_current_task_by_idx(i);
-            if let Some(task) = task {
-                let task_def = task.get_task_def();
-                quest.m_aCurrTaskID = task_def.task_id;
-                for (j, (npc_id, count)) in task.remaining_enemy_defeats.iter().enumerate() {
-                    quest.m_aKillNPCID[j] = *npc_id;
-                    quest.m_aKillNPCCount[j] = *count as i32;
-                }
-                for (j, (item_id, count)) in task_def.obj_qitems.iter().enumerate() {
-                    quest.m_aNeededItemID[j] = *item_id as i32;
-                    quest.m_aNeededItemCount[j] = *count as i32;
-                }
-            }
-        }
-        running_quests
+        std::array::from_fn(|i| self.get_current_task_by_idx(i).map_or_else(Default::default, Task::running_quest))
+    }
+
+    // PC_LOAD retains the original six dedicated slots plus three extension rows.
+    pub(crate) fn overflow_quests(&self) -> impl Iterator<Item = sRunningQuest> + '_ {
+        self.task_slots().skip(SIZEOF_RQUEST_SLOT as usize)
+            .filter_map(|i| self.get_current_task_by_idx(i))
+            .map(Task::running_quest)
     }
 
     pub fn get_active_task_id(&self) -> Option<i32> {
@@ -258,10 +266,10 @@ impl MissionJournal {
 
     pub fn set_active_mission_id(&mut self, mission_id: i32) -> FFResult<usize> {
         let mut current_mission_slot = None;
-        for idx in 0..6 {
+        for idx in self.task_slots() {
             if let Some(task) = self.get_current_task_by_idx(idx) {
                 let task_def = task.get_task_def();
-                if task_def.mission_id == mission_id {
+                if task_def.mission_id == mission_id && task.get_mission_def().mission_type != MissionType::Technical {
                     current_mission_slot = Some(idx);
                     break;
                 }
@@ -428,6 +436,20 @@ impl MissionJournal {
                     }
                     self.current_world_missions.push(task);
                 }
+                kind => {
+                    let limit = match kind {
+                        MissionType::WorldEvent => Some(12),
+                        MissionType::Temporary | MissionType::Secret => Some(4),
+                        MissionType::Technical => None,
+                        _ => unreachable!(),
+                    };
+                    if limit.is_some_and(|max| self.extended_missions.iter()
+                        .filter(|t| t.get_mission_def().mission_type == kind).count() >= max)
+                    {
+                        return Ok(false);
+                    }
+                    self.extended_missions.push(task);
+                }
             };
             true
         };
@@ -484,36 +506,25 @@ impl MissionJournal {
     }
 
     pub fn remove_task(&mut self, task_id: i32) -> FFResult<Task> {
-        for idx in 0..6 {
-            match idx {
-                0 => {
-                    if let Some(task) = &self.current_nano_mission {
-                        if task.get_task_id() == task_id {
-                            return Ok(self.current_nano_mission.take().unwrap());
-                        }
-                    }
-                }
-                1 => {
-                    if let Some(task) = &self.current_guide_mission {
-                        if task.get_task_id() == task_id {
-                            return Ok(self.current_guide_mission.take().unwrap());
-                        }
-                    }
-                }
-                2..=5 => {
-                    if let Some(task) = self.current_world_missions.get(idx - 2) {
-                        if task.get_task_id() == task_id {
-                            return Ok(self.current_world_missions.remove(idx - 2));
-                        }
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-        Err(FFError::build(
+        let idx = self.task_slots().find(|&i| {
+            self.get_current_task_by_idx(i).is_some_and(|task| task.task_id == task_id)
+        }).ok_or_else(|| FFError::build(
             Severity::Warning,
             format!("Tried to remove task {} that is not in progress", task_id),
-        ))
+        ))?;
+        // World and extended slots compact independently. Preserve the tracked
+        // mission even if a save occurs before another SET_CURRENT_MISSION_ID.
+        self.active_mission_slot = match self.active_mission_slot {
+            Some(active) if active == idx => None,
+            Some(active) if idx < active && (idx >= 6 || (idx >= 2 && active < 6)) => Some(active - 1),
+            other => other,
+        };
+        Ok(match idx {
+            0 => self.current_nano_mission.take().unwrap(),
+            1 => self.current_guide_mission.take().unwrap(),
+            2..=5 => self.current_world_missions.remove(idx - 2),
+            _ => self.extended_missions.remove(idx - 6),
+        })
     }
 
     pub fn mark_enemy_defeated(&mut self, enemy_type: i32) -> (HashSet<i32>, bool) {

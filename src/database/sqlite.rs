@@ -479,17 +479,15 @@ impl SqliteDatabase {
         {
             let save_rq_sql = Self::read_sql("save_running_quest")?;
             let mut save_rq = tx.prepare_cached(save_rq_sql)?;
-            for task in player.mission_journal.get_running_quests() {
-                if task.m_aCurrTaskID == 0 {
-                    continue;
-                }
+            for task in player.mission_journal.get_task_iter() {
+                let counts = task.get_remaining_enemy_defeats();
                 save_rq.execute(params_from_iter(
                     [
                         &pc_uid as &dyn ToSql,
-                        &(task.m_aCurrTaskID as Int),
-                        &(task.m_aKillNPCCount[0] as Int),
-                        &(task.m_aKillNPCCount[1] as Int),
-                        &(task.m_aKillNPCCount[2] as Int),
+                        &(task.get_task_id() as Int),
+                        &(counts[0] as Int),
+                        &(counts[1] as Int),
+                        &(counts[2] as Int),
                     ]
                     .iter()
                     .copied(),

@@ -170,6 +170,10 @@ pub fn gm_pc_goto(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState
         z: pkt.iToZ,
     };
 
+    gm_warp(client, state, pc_id, new_pos)
+}
+
+pub(super) fn gm_warp(client: &FFClient, state: &mut ShardServerState, pc_id: i32, new_pos: Position) -> FFResult<()> {
     let player = state.get_player_mut(pc_id)?;
     player.set_position(new_pos);
     player.clear_recall_point();

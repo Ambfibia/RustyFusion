@@ -74,6 +74,8 @@ impl StylePalette {
     const EYE_COLOR: RangeInclusive<i8> = 1..=10;
     const GENDER: RangeInclusive<i8> = 1..=2;
     const HAIR_COLOR: RangeInclusive<i8> = 1..=54;
+    // The same 72 additional swatches fit in both signed PCStyle bytes.
+    const CUSTOM_COLOR: RangeInclusive<i8> = 55..=126;
     const HEIGHT: RangeInclusive<i8> = 0..=4;
     const SKIN_COLOR: RangeInclusive<i8> = 1..=36;
     // Retrobution's additional face IDs alternate between the two genders.
@@ -97,13 +99,18 @@ impl TryFrom<sPCStyle> for PlayerStyle {
         if !StylePalette::BODY.contains(&style.iBody) {
             return Err(bad("body", style.iBody));
         }
-        if !StylePalette::EYE_COLOR.contains(&style.iEyeColor) {
+        if !StylePalette::EYE_COLOR.contains(&style.iEyeColor)
+            && (matches!(style.iFaceStyle, 13 | 14)
+                || !StylePalette::CUSTOM_COLOR.contains(&style.iEyeColor))
+        {
             return Err(bad("eye color", style.iEyeColor));
         }
         if !StylePalette::GENDER.contains(&style.iGender) {
             return Err(bad("gender", style.iGender));
         }
-        if !StylePalette::HAIR_COLOR.contains(&style.iHairColor) {
+        if !StylePalette::HAIR_COLOR.contains(&style.iHairColor)
+            && !StylePalette::CUSTOM_COLOR.contains(&style.iHairColor)
+        {
             return Err(bad("hair color", style.iHairColor));
         }
         if !StylePalette::HEIGHT.contains(&style.iHeight) {

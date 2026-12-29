@@ -176,6 +176,34 @@ pub fn nano_active(pkt: Packet, clients: &ClientMap, state: &mut ShardServerStat
     Ok(())
 }
 
+/// A server-side recall must update the owner's slot and the visible companion
+/// before announcing the action that caused it.
+pub(super) fn notify_recall(
+    client: &FFClient,
+    pc_id: i32,
+    condition_bit_flag: i32,
+    state: &mut ShardServerState,
+) {
+    client.send_packet(
+        P_FE2CL_REP_NANO_ACTIVE_SUCC,
+        &sP_FE2CL_REP_NANO_ACTIVE_SUCC {
+            iActiveNanoSlotNum: NANO_SLOT_NONE,
+            eCSTB___Add: 0,
+        },
+    );
+    let bcast = sP_FE2CL_NANO_ACTIVE {
+        iPC_ID: pc_id,
+        Nano: None.into_proto(),
+        iConditionBitFlag: condition_bit_flag,
+        eCSTB___Add: 0,
+    };
+    state
+        .entity_map
+        .for_each_around(EntityID::Player(pc_id), |c| {
+            c.send_packet(P_FE2CL_NANO_ACTIVE, &bcast);
+        });
+}
+
 pub fn charge_nano_stamina(client: &FFClient, state: &mut ShardServerState) -> FFResult<()> {
     let pc_id = client.get_player_id()?;
     let player = state.get_player_mut(pc_id)?;
@@ -346,25 +374,7 @@ pub fn nano_tune(pkt: Packet, client: &FFClient, state: &mut ShardServerState) -
         *player = player_working; // commit changes
 
         if recalled {
-            let condition_bit_flag = player.get_condition_bit_flag();
-            client.send_packet(
-                P_FE2CL_REP_NANO_ACTIVE_SUCC,
-                &sP_FE2CL_REP_NANO_ACTIVE_SUCC {
-                    iActiveNanoSlotNum: NANO_SLOT_NONE,
-                    eCSTB___Add: 0,
-                },
-            );
-            let bcast = sP_FE2CL_NANO_ACTIVE {
-                iPC_ID: pc_id,
-                Nano: None.into_proto(),
-                iConditionBitFlag: condition_bit_flag,
-                eCSTB___Add: 0,
-            };
-            state
-                .entity_map
-                .for_each_around(EntityID::Player(pc_id), |c| {
-                    c.send_packet(P_FE2CL_NANO_ACTIVE, &bcast);
-                });
+            notify_recall(client, pc_id, player.get_condition_bit_flag(), state);
         }
 
         let player = state.get_player(pc_id)?;

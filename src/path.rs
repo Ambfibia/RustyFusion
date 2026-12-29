@@ -52,6 +52,12 @@ impl Path {
         }
     }
 
+    pub(crate) fn translate(&mut self, offset: Position) {
+        for point in &mut self.points {
+            point.pos = point.pos + offset;
+        }
+    }
+
     pub fn get_points(&self) -> &[PathPoint] {
         &self.points
     }

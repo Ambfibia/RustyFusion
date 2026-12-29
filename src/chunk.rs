@@ -121,6 +121,7 @@ impl ChunkMap {
 }
 
 pub struct EntityMap {
+    pub(crate) editor: crate::server::shard::editor::WorldEditor,
     registry: HashMap<EntityID, RegistryEntry>,
     tickable: HashSet<EntityID>,
     players: HashSet<i32>,
@@ -362,6 +363,7 @@ impl EntityMap {
     }
 
     pub fn untrack(&mut self, id: EntityID) -> Box<dyn Entity> {
+        self.editor.untrack(id);
         if let EntityID::Player(pc) = id { self.players.remove(&pc); }
         self.tickable.remove(&id);
         self.registry
@@ -385,8 +387,8 @@ impl EntityMap {
             return;
         }
 
-        let around_from = self.remove_from_chunk(id);
-        let around_to = self.insert_into_chunk(id, to_chunk);
+        let mut around_from = self.remove_from_chunk(id);
+        let mut around_to = self.insert_into_chunk(id, to_chunk);
         self.refresh_tick(id);
         if matches!(id, EntityID::Player(_)) {
             // Only cells entering or leaving this player's visibility can change
@@ -405,6 +407,10 @@ impl EntityMap {
             return;
         }
 
+        // Extend just the visible set, after updating activation counts. A distant
+        // civilian must not activate mob AI or widen interaction and attack queries.
+        self.extend_npc_view(id, from_chunk, &mut around_from);
+        self.extend_npc_view(id, to_chunk, &mut around_to);
         let removed = around_from.difference(&around_to);
         for e in removed {
             // us to them
@@ -464,8 +470,51 @@ impl EntityMap {
         Ok(())
     }
 
+    fn is_friendly_npc(&self, id: EntityID) -> bool {
+        matches!(id, EntityID::NPC(_))
+            && self.get_entity::<NPC>(id).is_some_and(|npc| npc.team == crate::enums::CombatantTeam::Friendly)
+    }
+
+    fn extend_npc_view(&self, id: EntityID, center: Option<ChunkCoords>, result: &mut HashSet<EntityID>) {
+        const VIEW: usize = 30_000;
+        let Some(center) = center else { return };
+        let player = matches!(id, EntityID::Player(_));
+        if !player && !self.is_friendly_npc(id) {
+            return;
+        }
+        let near = get_visibility_range();
+        let far = VIEW.div_ceil(CHUNK_SIZE);
+        if near >= far {
+            return;
+        }
+        // Membership only changes at chunk boundaries. Test the closest two
+        // edges so a player at either edge can see at least 300 m ahead.
+        for cell in Self::get_coords_around(center, far) {
+            let dx = center.x.abs_diff(cell.x) as usize;
+            let dy = center.y.abs_diff(cell.y) as usize;
+            if dx.max(dy) <= near {
+                continue;
+            }
+            let x = dx.saturating_sub(1) * CHUNK_SIZE;
+            let y = dy.saturating_sub(1) * CHUNK_SIZE;
+            if x * x + y * y > VIEW * VIEW {
+                continue;
+            }
+            if let Some(chunk) = self.get_chunk(cell) {
+                result.extend(chunk.get_all().iter().copied().filter(|other| {
+                    if player { self.is_friendly_npc(*other) }
+                    else { matches!(other, EntityID::Player(_)) }
+                }));
+            }
+        }
+    }
+
     pub fn for_each_around(&mut self, id: EntityID, mut f: impl FnMut(&FFClient)) {
-        for eid in self.get_around_entity(id).iter() {
+        let mut neighbors = self.get_around_entity(id);
+        if matches!(id, EntityID::NPC(_)) {
+            self.extend_npc_view(id, self.get_entity_chunk(id), &mut neighbors);
+        }
+        for eid in &neighbors {
             let e = self.registry.get(eid).unwrap().entity.as_ref();
             if let Some(client) = e.get_client() {
                 if self.registry.get(&id).is_some_and(|source| source.entity.visible_to(e)) {f(&client);}
@@ -767,6 +816,7 @@ impl EntityMap {
 impl Default for EntityMap {
     fn default() -> Self {
         Self {
+            editor: Default::default(),
             registry: HashMap::new(),
             tickable: HashSet::new(),
             players: HashSet::new(),
@@ -914,6 +964,35 @@ mod tests {
         map.track(Box::new(entity), TickMode::WhenLoaded);
         map.update(id, Some(chunk), false);
         (id, chunk)
+    }
+
+    #[test]
+    fn civilian_preload_is_symmetric_without_widening_simulation() {
+        crate::tabledata::tdata_init().unwrap();
+        let mut map = EntityMap::default();
+        let instance = default_instance();
+        let (pc, cell) = place_entity(&mut map, MockEntity::new_player(1, pos_for_chunk(40, 40), instance));
+        let other_pos = pos_for_chunk(45, 40);
+        let civilian = NPC::new(1, 719, other_pos, 0, instance).unwrap();
+        let other = civilian.get_chunk_coords();
+        let id = map.track(Box::new(civilian), TickMode::WhenLoaded);
+        map.update(id, Some(other), true);
+        let (neighbor, _) = place_entity(&mut map, MockEntity::new_player(2, other_pos, instance));
+        let (mob, _) = place_entity(&mut map, MockEntity::new_npc(2, other_pos, instance));
+        let mut visible = HashSet::new();
+        map.extend_npc_view(pc, Some(cell), &mut visible);
+        assert!(visible.contains(&id));
+        assert!(!visible.contains(&neighbor));
+        assert!(!visible.contains(&mob));
+        assert!(!map.get_around_entity(pc).contains(&id));
+        visible.clear();
+        map.extend_npc_view(id, Some(other), &mut visible);
+        assert!(visible.contains(&pc));
+        map.update(neighbor, None, true);
+        assert!(!map.get_tickable_ids().any(|entry| entry == id));
+        visible.clear();
+        map.extend_npc_view(pc, Some(ChunkCoords { x: 39, ..cell }), &mut visible);
+        assert!(!visible.contains(&id));
     }
 
     #[test]

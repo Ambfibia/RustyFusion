@@ -42,6 +42,7 @@ struct XDTData {
     respawn_data: Vec<RespawnPoint>,
     player_data: HashMap<i16, PlayerData>,
     npc_data: HashMap<i32, NPCData>,
+    npc_groups: Vec<Vec<i32>>,
 }
 impl XDTData {
     fn load() -> Result<Self, String> {
@@ -69,6 +70,13 @@ impl XDTData {
                 .map_err(|e| format!("Error loading respawn data: {}", e))?,
             player_data: load_player_data(&root)
                 .map_err(|e| format!("Error loading player data: {}", e))?,
+            npc_groups: get_array(get_object(&root, "m_pNpcTable")?, "m_pNpcGroupData")?
+                .iter()
+                .map(|row| (1..=5).filter_map(|i| {
+                    let ty = i32::try_from(row.get(format!("iMember{i}"))?.as_i64()?).ok()?;
+                    (ty > 0).then_some(ty)
+                }).collect())
+                .collect(),
             npc_data: load_npc_data(&root).map_err(|e| format!("Error loading NPC data: {}", e))?,
         })
         .and_then(|data| {
@@ -96,6 +104,7 @@ fn validate_nano_skills(nano_data: &NanoData, skill_data: &SkillData) -> Result<
 
 #[derive(Debug)]
 struct NPCSpawnData {
+    source_key: i32,
     hidden: bool,
     map_icon: Option<bool>,
     interactable: bool,
@@ -728,9 +737,69 @@ impl TableData {
                     npc.path = Some(path.clone());
                 }
             }
+            if !spawned.is_empty() {
+                let source = if dat.placement_id.is_some() { "npc" } else if dat.group_id.is_some() { "group" } else { "mob" };
+                let key = format!("{source}:{}:{}", dat.source_key, dat.npc_type);
+                entity_map.editor.record_npcs(key, dat.group_id, &spawned);
+            }
             npcs.extend(spawned);
         }
         npcs
+    }
+
+    // Keep actual placement groups when available. XDT supplies additional
+    // boss escorts, while ordinary ungrouped mobs can be placed as a trio.
+    pub(crate) fn editor_catalog(&self) -> Vec<(i32, i32, bool)> {
+        let mut groups = HashMap::new();
+        for row in &self.npcs {
+            if let Some(group) = row.group_id {
+                if !row.followers.is_empty() {
+                    let boss = row.followers.iter().any(|f| f.npc_type != row.npc_type);
+                    groups.entry((row.npc_type, boss)).or_insert(group);
+                }
+            }
+        }
+        for (index, members) in self.xdt_data.npc_groups.iter().enumerate() {
+            if members.len() >= 2 && members[0] != members[1] && members.iter().all(|ty|
+                self.xdt_data.npc_data.get(ty).is_some_and(|n| n.stats.team == CombatantTeam::Mob && n.stats.max_hp > 0))
+            {
+                groups.entry((members[0], true)).or_insert(-3 - index as i32);
+            }
+        }
+        for (&ty, data) in &self.xdt_data.npc_data {
+            if data.stats.team == CombatantTeam::Mob && data.stats.max_hp > 0 &&
+                !groups.contains_key(&(ty, true)) {
+                groups.entry((ty, false)).or_insert(-2);
+            }
+        }
+        let mut rows: Vec<_> = self.egg_data.egg_stats.keys().map(|&id| (id, -1, false)).collect();
+        rows.extend(groups.into_iter().map(|((ty, boss), group)| (ty, group, boss)));
+        rows.sort_unstable();
+        rows
+    }
+
+    pub(crate) fn make_editor_group(&self, map: &mut EntityMap, channel: u8, ty: i32, group: i32) -> Vec<NPC> {
+        if group >= 0 {
+            return self.make_group_npcs(map, channel, group);
+        }
+        let trio = [ty; 3];
+        let members = if group == -2 {
+            &trio[..]
+        } else if let Some(members) = self.xdt_data.npc_groups.get((-3i64 - group as i64) as usize) {
+            members.as_slice()
+        } else {
+            return vec![];
+        };
+        if members.first() != Some(&ty) { return vec![]; }
+        let offsets = [(-320, -270), (320, -270), (-420, 160), (420, 160)];
+        let data = NPCSpawnData {
+            source_key: group, hidden: false, map_icon: None, interactable: true,
+            scale: 1., path_id: None, placement_id: None, group_id: None, npc_type: ty,
+            pos: Position::default(), angle: 0, map_num: None,
+            followers: members[1..].iter().zip(offsets).map(|(&npc_type, (x, y))|
+                FollowerData { npc_type, offset: Position::new(x, y, 0) }).collect(),
+        };
+        Self::make_npcs_from_spawn_data(&data, map, channel)
     }
 
     pub fn make_group_npcs(
@@ -776,6 +845,7 @@ impl TableData {
                 },
                 false,
             );
+            entity_map.editor.record_egg(&egg);
             eggs.push(egg);
         }
         eggs
@@ -2434,6 +2504,7 @@ fn load_npcs() -> Result<Vec<NPCSpawnData>, String> {
             let key: i32 = k.parse().map_err(|e| format!("Malformed NPC key: {}", e))?;
             if !npc_data_entry.fScale.is_finite() || !(0.01..=100.).contains(&npc_data_entry.fScale) {return Err(format!("Invalid NPC scale at {key}"));}
             let npc_data_entry = NPCSpawnData {
+                source_key: key,
                 hidden: npc_data_entry.bHidden,
                 map_icon: npc_data_entry.bMapIcon,
                 interactable: npc_data_entry.bInteractable,

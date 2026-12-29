@@ -137,11 +137,15 @@ ffenum!(TaskType, i32, 8, {
 });
 
 // eMissionTypeProperty.cs
-ffenum!(MissionType, i32, 4, {
+ffenum!(MissionType, i32, 8, {
     Unknown = 0,
     Guide = 1,
     Nano = 2,
     Normal = 3,
+    WorldEvent = 4,
+    Temporary = 5,
+    Secret = 6,
+    Technical = 7,
 });
 
 ffenum!(RewardType, i32, {

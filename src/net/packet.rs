@@ -70,6 +70,12 @@ impl Packet {
         })
     }
 
+    pub(crate) fn from_payload(id: PacketID, payload: &[u8]) -> FFResult<Self> {
+        let mut builder = PacketBuilder::new(id);
+        builder.buf.push_bytes(payload)?;
+        builder.build()
+    }
+
     pub fn get<T: FFPacket>(&self) -> FFResult<&T> {
         PacketReader::new(self).get_struct()
     }
@@ -386,6 +392,7 @@ pub enum PacketID {
     P_CL2FE_GM_REQ_REWARD_RATE = 0x130000a3,           // 318767267
     P_CL2FE_REQ_PC_ITEM_ENCHANT = 0x130000a4,          // 318767268
     // Retrobution (FFOne) extension
+    P_CL2FE_WORLD_EDIT = 0x130000b0,
     P_CL2FE_REQ_PC_BARBER_OPEN = 0x130000a5,
     P_CL2FE_REQ_PC_BARBER_CONFIRM = 0x130000a6,
     P_CL2FE_REQ_AMBIENT_BARK = 0x130000a8,
@@ -707,7 +714,10 @@ pub enum PacketID {
     P_FE2CL_USER_VIEW = 0x3100013e,
     P_FE2CL_COMPLETION_BRANCH = 0x3100013f,
     P_FE2CL_NPC_SPEECH = 0x31000140,
+    P_FE2CL_WORLD_EDIT_REPLY = 0x31000150,
+    P_FE2CL_MISSION_EDIT = 0x31000151,
     P_FE2CL_NPC_MAP_INVALIDATE = 0x31000141,
+    P_FE2CL_MISSION_PAGE = 0x31000148,
     P_FE2CL_REP_PRESENT_NPC_TYPES = 0x31000137, // 822083895
 
     P_LS2CL_REP_LOGIN_SUCC = 0x21000001,            // 553648129
@@ -1367,6 +1377,13 @@ impl FFPacket for NativeUserView {}
 #[derive(Debug, Copy, Clone)]
 pub struct NativeCompletionBranch {pub task:i32,pub variant:i32,pub npc:i32,pub next_task:i32}
 impl FFPacket for NativeCompletionBranch {}
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct NativeMissionPage {
+    pub offset: i32,
+    pub count: i32,
+}
+impl FFPacket for NativeMissionPage {}
 #[repr(C, packed(4))]
 #[derive(Debug, Copy, Clone)]
 pub struct NativeNpcSpeech{pub npc:i32,pub kind:i32,pub line:i32}

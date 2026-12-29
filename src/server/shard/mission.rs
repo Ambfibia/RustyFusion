@@ -1,6 +1,6 @@
 use crate::{
     defines::{RANGE_INTERACT, RANGE_TRIGGER},
-    entity::{Combatant, Entity, EntityID},
+    entity::{Combatant, Entity, EntityID, Player},
     enums::{ItemLocation, ItemType, MissionType, TaskType},
     error::*,
     mission::Task,
@@ -11,6 +11,72 @@ use crate::{
     state::ShardServerState,
     tabledata::tdata_get,
 };
+
+// A full quest bag can still surrender items, grow an existing stack or exchange
+// a consumed item for a new one. Release consumed stacks before allocating slots.
+fn plan_quest_items(
+    player: &Player,
+    deltas: &std::collections::HashMap<i16, isize>,
+) -> Option<Vec<(i16, usize)>> {
+    let mut changes = Vec::with_capacity(deltas.len());
+    let mut slots = player.get_free_slots(ItemLocation::QInven);
+    let mut needed = 0;
+    for (&id, &delta) in deltas {
+        let before = player.get_quest_item_count(id);
+        let after = before.saturating_add_signed(delta);
+        if after == before {
+            continue;
+        }
+        if after == 0 {
+            slots += 1;
+        } else if before == 0 {
+            needed += 1;
+        }
+        changes.push((id, after));
+    }
+    if needed > slots {
+        return None;
+    }
+    changes.sort_unstable_by_key(|&(id, count)| (count != 0, id));
+    Some(changes)
+}
+
+fn apply_quest_items(
+    player: &mut Player,
+    client: &FFClient,
+    task: i32,
+    changes: Vec<(i16, usize)>,
+) -> FFResult<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut packet = PacketBuilder::new(P_FE2CL_REP_REWARD_ITEM).with(&sP_FE2CL_REP_REWARD_ITEM {
+        m_iCandy: player.get_taros() as i32,
+        m_iFusionMatter: player.get_fusion_matter() as i32,
+        m_iBatteryN: player.get_nano_potions() as i32,
+        m_iBatteryW: player.get_weapon_boosts() as i32,
+        iItemCnt: changes.len() as i8,
+        iFatigue: 100,
+        iFatigue_Level: 1,
+        iNPC_TypeID: 0,
+        iTaskID: task,
+    });
+    for (id, count) in changes {
+        let slot = player.set_quest_item_count(id, count)?;
+        packet.push(&sItemReward {
+            sItem: sItemBase {
+                iType: if count == 0 { 0 } else { ItemType::Quest as i16 },
+                iID: if count == 0 { 0 } else { id },
+                iOpt: count as i32,
+                iTimeLimit: unused!(),
+            },
+            eIL: ItemLocation::QInven as i32,
+            iSlotNum: slot as i32,
+        });
+    }
+    client.send_payload(packet.build()?);
+    Ok(())
+}
 
 pub fn task_start(pkt: Packet, client: &FFClient, state: &mut ShardServerState) -> FFResult<()> {
     let pkt: &sP_CL2FE_REQ_PC_TASK_START = pkt.get()?;
@@ -217,19 +283,10 @@ fn start_requested_task_with_reply(pkt:&sP_CL2FE_REQ_PC_TASK_START,client:&FFCli
             }
         }
 
-        // check for free qitem slots. this is stricter than it needs to be but
-        // we can keep it as long as we don't run into problems
-        if task_def.given_qitems.len() > player.get_free_slots(ItemLocation::QInven) {
-            return Err(FFError::build(
-                Severity::Warning,
-                format!(
-                    "Tried to start task {} with {} qitems but only {} qitem slots",
-                    pkt.iTaskNum,
-                    task_def.given_qitems.len(),
-                    player.get_free_slots(ItemLocation::QInven)
-                ),
-            ));
-        }
+        let quest_items = plan_quest_items(player, &task_def.given_qitems).ok_or_else(|| {
+            inventory_full = true;
+            FFError::build(Severity::Warning, "No space for mission start items".into())
+        })?;
 
         if !administrative&&!task_def.required_bark.allows(player){return Err(FFError::build(Severity::Warning,"Required NPC bark is missing or expired".into()));}
         if !player.mission_requirements_allowed(&task_def.inventory){return Err(FFError::build(Severity::Warning,"Required item, equipment or currency is missing".into()));}
@@ -273,41 +330,7 @@ fn start_requested_task_with_reply(pkt:&sP_CL2FE_REQ_PC_TASK_START,client:&FFCli
         }
         let player = state.get_player_mut(pc_id).unwrap();
 
-        // grant qitems
-        if !task_def.given_qitems.is_empty() {
-            let mut qitem_pkt =
-                PacketBuilder::new(P_FE2CL_REP_REWARD_ITEM).with(&sP_FE2CL_REP_REWARD_ITEM {
-                    m_iCandy: player.get_taros() as i32,
-                    m_iFusionMatter: player.get_fusion_matter() as i32,
-                    m_iBatteryN: player.get_nano_potions() as i32,
-                    m_iBatteryW: player.get_weapon_boosts() as i32,
-                    iItemCnt: task_def.given_qitems.len() as i8,
-                    iFatigue: 100,
-                    iFatigue_Level: 1,
-                    iNPC_TypeID: 0,
-                    iTaskID: task_def.task_id,
-                });
-
-            for (qitem_id, qitem_count_mod) in &task_def.given_qitems {
-                let curr_count = player.get_quest_item_count(*qitem_id) as isize;
-                let new_count = (curr_count + *qitem_count_mod).max(0) as usize;
-                let qitem_slot = player.set_quest_item_count(*qitem_id, new_count).unwrap();
-                qitem_pkt.push(&sItemReward {
-                    sItem: sItemBase {
-                        iType: if new_count == 0 { 0 } else { ItemType::Quest as i16 },
-                        iID: if new_count == 0 { 0 } else { *qitem_id },
-                        iOpt: new_count as i32,
-                        iTimeLimit: unused!(),
-                    },
-                    eIL: ItemLocation::QInven as i32,
-                    iSlotNum: qitem_slot as i32,
-                });
-            }
-
-            if let Some(qitem_pkt) = log_if_failed(qitem_pkt.build()) {
-                client.send_payload(qitem_pkt);
-            }
-        }
+        apply_quest_items(player, client, task_def.task_id, quest_items)?;
 
         let resp = sP_FE2CL_REP_PC_TASK_START_SUCC {
             iTaskNum: pkt.iTaskNum,
@@ -318,6 +341,10 @@ fn start_requested_task_with_reply(pkt:&sP_CL2FE_REQ_PC_TASK_START,client:&FFCli
         };
 
         if reply {client.send_packet(P_FE2CL_REP_PC_TASK_START_SUCC, &resp);}
+        // Clear old branch visibility only after the journal accepted a restart.
+        if administrative && pkt.iTaskNum == mission_def.first_task_id {
+            crate::mission_stage::reset(state, pc_id, mission_def.mission_id);
+        }
         if reply{crate::mission_stage::stage_started(state,pc_id,pkt.iTaskNum,false);}
         Ok(())
     })()
@@ -348,7 +375,10 @@ pub fn task_stop(pkt: Packet, client: &FFClient, state: &mut ShardServerState) -
     player.mission_journal.remove_task(pkt.iTaskNum)?;
 
     for item_id in &task_def.delete_qitems {
-        let qitem_slot = player.set_quest_item_count(*item_id, 0).unwrap();
+        if player.get_quest_item_count(*item_id) == 0 {
+            continue;
+        }
+        let qitem_slot = player.set_quest_item_count(*item_id, 0)?;
         // client doesn't automatically delete qitems clientside
         let pkt = sP_FE2CL_REP_PC_ITEM_DELETE_SUCC {
             eIL: ItemLocation::QInven as i32,
@@ -404,7 +434,7 @@ pub fn task_end(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) 
         if task_def.task_type==TaskType::SelfCompleting {
             if !player.mission_requirements_allowed(&task_def.inventory){return Err(FFError::build(Severity::Warning,"Self-completing mission requirements are no longer met".into()));}
             let npc=state.get_npc(pkt.iNPC_ID)?;
-            if !npc.interactable || (branch.is_none()&&task_def.prereq_npc_type!=Some(npc.ty)){return Err(FFError::build(Severity::Warning,"Invalid self-completing mission giver".into()));}
+            if !npc.interactable || !npc.visible_to(player) || (branch.is_none()&&task_def.prereq_npc_type!=Some(npc.ty)){return Err(FFError::build(Severity::Warning,"Invalid self-completing mission giver".into()));}
             state.entity_map.validate_proximity(&[EntityID::Player(pc_id),EntityID::NPC(pkt.iNPC_ID)],RANGE_INTERACT)?;
         }
 
@@ -612,19 +642,10 @@ pub fn task_end(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) 
             }
         }
 
-        // check for free qitem slots for qitem rewards
-        if player.get_free_slots(ItemLocation::QInven) < task_def.succ_qitems.len() {
+        let quest_items = plan_quest_items(player, &task_def.succ_qitems).ok_or_else(|| {
             error_code = codes::TaskEndErr::InventoryFull;
-            return Err(FFError::build(
-                Severity::Warning,
-                format!(
-                    "Tried to end task {} with {} qitems but only {} qitem slots",
-                    pkt.iTaskNum,
-                    task_def.succ_qitems.len(),
-                    player.get_free_slots(ItemLocation::QInven)
-                ),
-            ));
-        }
+            FFError::build(Severity::Warning, "No space for mission completion items".into())
+        })?;
 
         // all clear, mark the task completed. it'll be overwritten by the next task
         if task_def.task_type==TaskType::SelfCompleting{crate::mission_stage::stage_started(state,pc_id,pkt.iTaskNum,false);}
@@ -640,41 +661,7 @@ pub fn task_end(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) 
         }
         let player = state.get_player_mut(pc_id).unwrap();
 
-        // success qitem changes
-        if !task_def.succ_qitems.is_empty() {
-            let mut qitem_pkt =
-                PacketBuilder::new(P_FE2CL_REP_REWARD_ITEM).with(&sP_FE2CL_REP_REWARD_ITEM {
-                    m_iCandy: player.get_taros() as i32,
-                    m_iFusionMatter: player.get_fusion_matter() as i32,
-                    m_iBatteryN: player.get_nano_potions() as i32,
-                    m_iBatteryW: player.get_weapon_boosts() as i32,
-                    iItemCnt: task_def.succ_qitems.len() as i8,
-                    iFatigue: 100,
-                    iFatigue_Level: 1,
-                    iNPC_TypeID: 0,
-                    iTaskID: task_def.task_id,
-                });
-
-            for (qitem_id, qitem_count_mod) in &task_def.succ_qitems {
-                let curr_count = player.get_quest_item_count(*qitem_id) as isize;
-                let new_count = (curr_count + *qitem_count_mod).max(0) as usize;
-                let qitem_slot = player.set_quest_item_count(*qitem_id, new_count).unwrap();
-                qitem_pkt.push(&sItemReward {
-                    sItem: sItemBase {
-                        iType: if new_count == 0 { 0 } else { ItemType::Quest as i16 },
-                        iID: if new_count == 0 { 0 } else { *qitem_id },
-                        iOpt: new_count as i32,
-                        iTimeLimit: unused!(),
-                    },
-                    eIL: ItemLocation::QInven as i32,
-                    iSlotNum: qitem_slot as i32,
-                });
-            }
-
-            if let Some(qitem_pkt) = log_if_failed(qitem_pkt.build()) {
-                clients.get_sender().send_payload(qitem_pkt);
-            }
-        }
+        apply_quest_items(player, clients.get_sender(), task_def.task_id, quest_items)?;
 
         if let Some(reward_id) = task_def.succ_reward {
             match tdata_get()
