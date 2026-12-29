@@ -98,7 +98,13 @@ pub async fn pc_enter(
     // Phase 2: get the player, either from the existing session or from DB (lock NOT held)
     let player_uid = login_data.iPC_UID;
     let mut player = match existing_player {
-        Some(player) => player,
+        Some(mut player) => {
+            // A duplicate login reuses the live player without a database load.
+            if player.get_mapnum() == ID_OVERWORLD {
+                player.restore_position(player.get_position());
+            }
+            player
+        }
         None => {
             let db = db_get();
             match db
@@ -1184,11 +1190,23 @@ fn relay_player_movement<T: FFPacket>(
     if state.entity_map.get_entity_chunk(entity_id).is_none() {
         return Ok(());
     }
-    let packet = Packet::new(packet_id, movement)?;
     let player = state.get_player_mut(pc_id)?;
     if player.get_skyway_ride().is_some() {
         return Ok(());
     }
+    if player.get_mapnum() == ID_OVERWORLD && !pos.in_world_bounds() {
+        // Keep the last accepted position and interest set. GOTO corrects only
+        // the sender without detaching the player for a new loading handshake.
+        let last = player.get_position();
+        if let Some(client) = player.get_client() {
+            client.send_packet(
+                P_FE2CL_REP_PC_GOTO_SUCC,
+                &sP_FE2CL_REP_PC_GOTO_SUCC { iX: last.x, iY: last.y, iZ: last.z },
+            );
+        }
+        return Ok(());
+    }
+    let packet = Packet::new(packet_id, movement)?;
     player.set_position(pos);
     if let Some(angle) = angle {
         player.set_rotation(angle);

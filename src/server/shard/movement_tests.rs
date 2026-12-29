@@ -45,6 +45,60 @@ fn packets(rx: &mut UnboundedReceiver<ClientMessage>) -> Vec<Packet> {
 }
 
 #[test]
+fn overworld_edge_keeps_last_position_and_corrects_only_the_sender() {
+    use crate::chunk::MAP_SIZE;
+
+    tdata_init().unwrap();
+    let mut state = ShardServerState::default();
+    state.entity_map = EntityMap::default();
+    let start = Position::new(627890, 12, -8323);
+    let (owner, mut rx) = place_player(&mut state, 1, start);
+    let (peer, mut peer_rx) = place_player(&mut state, 2, start);
+    let connections = HashMap::from([(1, owner), (2, peer)]);
+    let sender = ClientMap::new(1, &connections);
+    packets(&mut rx);
+    packets(&mut peer_rx);
+    let original = state.entity_map.get_entity_chunk(EntityID::Player(1));
+    for (x, y) in [
+        (627890, -1606),
+        (-1, 0),
+        (MAP_SIZE, 1),
+        (1, MAP_SIZE),
+        (i32::MIN, i32::MAX),
+    ] {
+        let movement = sP_CL2FE_REQ_PC_MOVE {
+            iX: x, iY: y, iZ: -8323, iAngle: 45,
+            ..Default::default()
+        };
+        pc_move(
+            Packet::new(P_CL2FE_REQ_PC_MOVE, &movement).unwrap(),
+            &sender,
+            &mut state,
+            SystemTime::now(),
+        ).unwrap();
+        let replies = packets(&mut rx);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id(), P_FE2CL_REP_PC_GOTO_SUCC);
+        let correction = replies[0].get::<sP_FE2CL_REP_PC_GOTO_SUCC>().unwrap();
+        assert_eq!(Position::new(correction.iX, correction.iY, correction.iZ), start);
+        let player = state.get_player(1).unwrap();
+        assert_eq!((player.get_position(), player.get_rotation()), (start, 90));
+        assert_eq!(state.entity_map.get_entity_chunk(EntityID::Player(1)), original);
+        assert!(packets(&mut peer_rx).is_empty());
+    }
+    let stop = sP_CL2FE_REQ_PC_STOP { iX: start.x, iY: 0, iZ: -8500, iCliTime: 1 };
+    pc_stop(
+        Packet::new(P_CL2FE_REQ_PC_STOP, &stop).unwrap(),
+        &sender,
+        &mut state,
+        SystemTime::now(),
+    ).unwrap();
+    assert_eq!(state.get_player(1).unwrap().get_position(), Position::new(start.x, 0, -8500));
+    assert!(packets(&mut rx).is_empty());
+    assert_eq!(packets(&mut peer_rx)[0].id(), P_FE2CL_PC_STOP);
+}
+
+#[test]
 fn mounting_recalls_the_active_nano_only_after_vehicle_validation() {
     use crate::item::Item;
 

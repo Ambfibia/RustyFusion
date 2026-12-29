@@ -289,11 +289,7 @@ impl PostgresDatabase {
         let pc_uid = player.get_uid();
         Self::exec(client,"save_native_mission_state",&[&pc_uid,&player.native_stage.serialize()?]).await?;
 
-        let position = if player.instance_id.instance_num.is_some() {
-            player.get_pre_warp().position
-        } else {
-            player.get_position()
-        };
+        let position = player.position_for_save();
 
         let nano_slots = player.nano_data.as_slots();
 
@@ -464,11 +460,6 @@ impl PostgresDatabase {
         player.first_name = first_name;
         player.last_name = last_name;
 
-        player.set_position(Position {
-            x: row.get("XCoordinate"),
-            y: row.get("YCoordinate"),
-            z: row.get("ZCoordinate"),
-        });
         player.set_rotation(row.get("Angle"));
 
         player.set_taros(row.get::<_, Int>("Taros") as u32);
@@ -504,6 +495,11 @@ impl PostgresDatabase {
         player_flags.payzone_flag = row.get::<_, Int>("PayZoneFlag") != 0;
         player_flags.name_check = (row.get::<_, Int>("NameCheck") as i8).try_into()?;
         player.flags = player_flags;
+        player.restore_position(Position {
+            x: row.get("XCoordinate"),
+            y: row.get("YCoordinate"),
+            z: row.get("ZCoordinate"),
+        });
 
         let guide: PlayerGuide = (row.get::<_, Int>("Mentor") as i16).try_into()?;
         player.restore_guide(guide, row.try_get("MentorCount")?)?;
@@ -764,6 +760,7 @@ impl DbImpl for PostgresDatabase {
 
     async fn init_player(&self, acc_id: BigInt, player: &Player) -> FFResult<()> {
         let mut client = self.get_client().await?;
+        let position = player.position_for_save();
         let updated = Self::exec(
             &mut client,
             "init_player",
@@ -774,9 +771,9 @@ impl DbImpl for PostgresDatabase {
                 &player.last_name,
                 &(player.get_style().iNameCheck as Int),
                 &(player.get_slot_num() as Int),
-                &player.get_position().x,
-                &player.get_position().y,
-                &player.get_position().z,
+                &position.x,
+                &position.y,
+                &position.z,
                 &player.get_rotation(),
                 &player.get_hp(),
                 &player.flags.skyway_flags.to_bytes().as_slice(),

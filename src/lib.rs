@@ -92,6 +92,12 @@ impl Position {
         Self { x, y, z }
     }
 
+    pub fn in_world_bounds(self) -> bool {
+        // Check centimetres before chunk division rounds small negatives to zero.
+        // Z is altitude and is commonly negative.
+        (0..chunk::MAP_SIZE).contains(&self.x) && (0..chunk::MAP_SIZE).contains(&self.y)
+    }
+
     pub fn from_client_coords(x: f32, y: f32, z: f32) -> Self {
         const CLIENT_TO_SERVER_SCALE: f32 = 100.0;
         Position {

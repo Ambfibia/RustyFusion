@@ -14,6 +14,7 @@ macro_rules! for_each_db_test {
         $macro!(test_account_crud);
         $macro!(test_player_init_load);
         $macro!(test_player_save_reload);
+        $macro!(test_overworld_position_recovery);
         $macro!(test_other_past_player);
         $macro!(test_save_players_batch);
         $macro!(test_equipment_reload);
@@ -176,6 +177,43 @@ pub async fn test_player_save_reload<D: DbImpl>(db: &Database<D>) {
     assert!(reloaded.is_future_done());
     let roster = db.load_players(acc.id).await.unwrap();
     assert!(roster[0].is_future_done());
+}
+
+pub async fn test_overworld_position_recovery<D: DbImpl>(db: &Database<D>) {
+    use crate::{chunk::MAP_SIZE, entity::Entity, Position};
+
+    let acc = db.create_account("worldedge", "h").await.unwrap();
+    let uid = 2007;
+    let mut player = make_player(uid, 1);
+    db.init_player(acc.id, &player).await.unwrap();
+    player.flags.tutorial_flag = true;
+    player.set_taros(12345);
+    let outside = Position::new(627890, -1606, -8323);
+    player.restore_position(outside);
+    assert_eq!(player.get_position(), Position::new(632032, 187177, -5500));
+    player.set_position(outside);
+    assert_eq!(player.position_for_save(), Position::new(632032, 187177, -5500));
+    db.save_player(&player).await.unwrap();
+    let mut loaded = db.load_player(acc.id, uid).await.unwrap().unwrap();
+    assert_eq!(loaded.get_position(), Position::new(632032, 187177, -5500));
+    assert_eq!(loaded.get_taros(), 12345);
+    assert!(!loaded.is_future_done());
+
+    loaded.set_future_done();
+    loaded.set_position(Position::new(MAP_SIZE, 1, -5700));
+    db.save_player(&loaded).await.unwrap();
+    let roster = db.load_players(acc.id).await.unwrap();
+    assert_eq!(roster[0].get_position(), Position::new(373330, 442600, -5700));
+    assert!(roster[0].is_future_done());
+
+    let entrance = Position::new(MAP_SIZE - 1, 0, -7000);
+    loaded.set_position(entrance);
+    loaded.set_pre_warp();
+    loaded.instance_id.instance_num = Some(1);
+    loaded.set_position(outside);
+    db.save_player(&loaded).await.unwrap();
+    let back = db.load_player(acc.id, uid).await.unwrap().unwrap();
+    assert_eq!(back.get_position(), entrance);
 }
 
 pub async fn test_other_past_player<D: DbImpl>(db: &Database<D>) {

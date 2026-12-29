@@ -174,6 +174,9 @@ pub fn gm_pc_goto(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState
 }
 
 pub(super) fn gm_warp(client: &FFClient, state: &mut ShardServerState, pc_id: i32, new_pos: Position) -> FFResult<()> {
+    if !new_pos.in_world_bounds() {
+        return crate::helpers::send_system_message(client, "Destination is outside the world map.");
+    }
     let player = state.get_player_mut(pc_id)?;
     player.set_position(new_pos);
     player.clear_recall_point();
@@ -555,6 +558,9 @@ pub fn gm_target_pc_teleport(
         ),
     };
 
+    if dest_inst_id.map_num == ID_OVERWORLD && !dest_pos.in_world_bounds() {
+        return crate::helpers::send_system_message(client, "Destination is outside the world map.");
+    }
     let player = state.get_player_mut(target_pc_id).unwrap();
     player.clear_recall_point();
     player.set_pre_warp();

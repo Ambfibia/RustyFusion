@@ -34,7 +34,6 @@ use crate::{
     Position,
 };
 
-use rand::Rng;
 use uuid::Uuid;
 #[path = "player/inventory_actions.rs"]
 mod inventory_actions;
@@ -1478,6 +1477,38 @@ impl Player {
         self.flags.skyway_flags.get((location_id - 1) as usize)
     }
 
+    const SECTOR_V_FUTURE: Position = Position { x: 632032, y: 187177, z: -5500 };
+
+    // Both the roster and the shard load an overworld position. Recovery must
+    // never replay the tutorial rewards or the time machine's quest changes.
+    fn overworld_position(&self, pos: Position) -> Position {
+        if pos.in_world_bounds() {
+            return pos;
+        }
+        if self.is_future_done() {
+            const TIME_MACHINE_EXIT: i32 = 76;
+            if let Ok(warp) = tdata_get().get_warp_data(TIME_MACHINE_EXIT) {
+                if warp.map_num == ID_OVERWORLD && warp.pos.in_world_bounds() {
+                    return warp.pos;
+                }
+            }
+        }
+        Self::SECTOR_V_FUTURE
+    }
+
+    pub(crate) fn restore_position(&mut self, pos: Position) {
+        self.position = self.overworld_position(pos);
+    }
+
+    pub(crate) fn position_for_save(&self) -> Position {
+        let pos = if self.instance_id.instance_num.is_some() {
+            self.pre_warp_data.position
+        } else {
+            self.position
+        };
+        self.overworld_position(pos)
+    }
+
     pub fn set_tutorial_done(&mut self) {
         if self.flags.tutorial_flag {
             return;
@@ -1500,14 +1531,7 @@ impl Player {
             Some(Item::new(ItemType::Hand, ID_LIGHTNING_GUN)),
         )
         .unwrap();
-        // place in Sector V future
-        let mut rand = rand::thread_rng();
-        let range = 0; //PC_START_LOCATION_RANDOM_RANGE as i32 / 2;
-        self.position = Position {
-            x: 632032 + rand.gen_range(-range..=range),
-            y: 187177 + rand.gen_range(-range..=range),
-            z: -5500,
-        }
+        self.position = Self::SECTOR_V_FUTURE;
     }
 
     pub(crate) fn restore_tutorial_missions(&mut self) {

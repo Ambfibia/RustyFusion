@@ -354,11 +354,7 @@ impl SqliteDatabase {
         let pc_uid = player.get_uid();
         Self::exec_in(tx,"save_native_mission_state",&[&pc_uid,&player.native_stage.serialize()?])?;
 
-        let position = if player.instance_id.instance_num.is_some() {
-            player.get_pre_warp().position
-        } else {
-            player.get_position()
-        };
+        let position = player.position_for_save();
 
         let nano_slots = player.nano_data.as_slots();
         let skyway_bytes = player.flags.skyway_flags.to_bytes();
@@ -533,11 +529,6 @@ impl SqliteDatabase {
         player.first_name = first_name;
         player.last_name = last_name;
 
-        player.set_position(Position {
-            x: row.get("XCoordinate"),
-            y: row.get("YCoordinate"),
-            z: row.get("ZCoordinate"),
-        });
         player.set_rotation(row.get("Angle"));
 
         player.set_taros(row.get::<Int>("Taros") as u32);
@@ -573,6 +564,11 @@ impl SqliteDatabase {
         player_flags.payzone_flag = row.get::<Int>("PayZoneFlag") != 0;
         player_flags.name_check = (row.get::<Int>("NameCheck") as i8).try_into()?;
         player.flags = player_flags;
+        player.restore_position(Position {
+            x: row.get("XCoordinate"),
+            y: row.get("YCoordinate"),
+            z: row.get("ZCoordinate"),
+        });
 
         let guide: PlayerGuide = (row.get::<Int>("Mentor") as i16).try_into()?;
         player.restore_guide(guide, row.try_get("MentorCount")?)?;
@@ -789,7 +785,7 @@ impl DbImpl for SqliteDatabase {
         let updated = conn
             .interact(move |conn| -> FFResult<u64> {
                 let pc_uid = player.get_uid();
-                let position = player.get_position();
+                let position = player.position_for_save();
                 let skyway_bytes = player.flags.skyway_flags.to_bytes();
                 let tip_bytes = player.flags.tip_flags.to_bytes();
                 let quest_bytes = player.mission_journal.completed_mission_flags.to_bytes();
