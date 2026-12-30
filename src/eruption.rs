@@ -30,7 +30,7 @@ pub fn try_begin(npc_id: i32, state: &mut ShardServerState) -> FFResult<bool> {
         return Ok(false);
     }
     let player = state.get_player(pc_id)?;
-    if player.is_dead() {
+    if player.is_dead() || player.hidden_from_mobs() {
         return Ok(false);
     }
     let position = player.get_position();
@@ -74,6 +74,7 @@ pub fn is_interrupted(npc_id: i32, state: &ShardServerState) -> bool {
         return true;
     };
     player.is_dead()
+        || player.hidden_from_mobs()
         || player.get_chunk_coords().i != npc.get_chunk_coords().i
         || player.get_position().distance_to(&npc.spawn_position) > stats.combat_range
 }
@@ -112,6 +113,7 @@ pub fn finish(npc_id: i32, state: &mut ShardServerState) -> FFResult<bool> {
                 let dx = f64::from(pos.x) - f64::from(position.x);
                 let dy = f64::from(pos.y) - f64::from(position.y);
                 !p.is_dead()
+                    && !p.hidden_from_mobs()
                     && p.get_chunk_coords().i == instance
                     && dx.hypot(dy) < f64::from(skill.range)
             })

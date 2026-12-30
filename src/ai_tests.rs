@@ -960,6 +960,71 @@ fn pack_followers_resync_hp_when_the_leader_gets_home() {
 }
 
 #[test]
+fn mob_invisibility_breaks_aggro_and_prevents_attacks_until_disabled() {
+    let id = 2_000_000_961;
+    let (mut state, mut rx) = fixture(id, ROAMING_MOB, 50);
+    let target = EntityID::Player(PC_ID);
+    state.get_npc_mut(id).unwrap().acquire_target(target);
+    let player = state.get_player_mut(PC_ID).unwrap();
+    player.invisible = true;
+    let hp = player.get_hp();
+    assert!(!player.in_aggro_range(0, 400));
+    assert_eq!(player.take_damage(10, Some(EntityID::NPC(id))), 0);
+    skills::do_basic_attack(
+        EntityID::NPC(id),
+        &[target],
+        false,
+        Default::default(),
+        &mut state,
+    )
+    .unwrap();
+    for _ in 0..12 {
+        tick(&mut state, id);
+    }
+    assert_eq!(state.get_npc(id).unwrap().target_id, None);
+    assert_eq!(state.get_player(PC_ID).unwrap().get_hp(), hp);
+    assert!(only(&drain(&mut rx), P_FE2CL_NPC_ATTACK_PCs).is_empty());
+    // The idle mob may roam farther than its sight radius while the player is hidden.
+    let position = state.get_npc(id).unwrap().get_position();
+    let player = state.get_player_mut(PC_ID).unwrap();
+    assert_eq!(player.take_damage(1, None), 1, "environmental damage remains enabled");
+    player.set_position(position);
+    player.invisible = false;
+    for _ in 0..12 {
+        tick(&mut state, id);
+    }
+    assert_eq!(state.get_npc(id).unwrap().target_id, Some(target));
+    assert!(state.get_player(PC_ID).unwrap().get_hp() < hp - 1);
+}
+
+#[test]
+fn mob_invisibility_cancels_windup_and_excludes_bystanders_from_eruption() {
+    let id = 2_000_000_962;
+    let (mut state, mut rx) = fixture(id, 7, 50);
+    let _other = add_player(&mut state, 2, BASE, false);
+    state.get_npc_mut(id).unwrap().acquire_target(EntityID::Player(PC_ID));
+    let hp = state.get_player(PC_ID).unwrap().get_hp();
+    let other_hp = state.get_player(2).unwrap().get_hp();
+    crate::corruption::FORCED_ROLL.with(|r| r.set(Some(0)));
+    assert!(crate::eruption::try_begin(id, &mut state).unwrap());
+    state.get_player_mut(PC_ID).unwrap().invisible = true;
+    assert!(!crate::eruption::finish(id, &mut state).unwrap());
+    assert!(!crate::eruption::try_begin(id, &mut state).unwrap());
+    state.get_npc_mut(id).unwrap().acquire_target(EntityID::Player(2));
+    assert!(crate::eruption::try_begin(id, &mut state).unwrap());
+    assert!(crate::eruption::finish(id, &mut state).unwrap());
+    crate::corruption::FORCED_ROLL.with(|r| r.set(None));
+    assert_eq!(state.get_player(PC_ID).unwrap().get_hp(), hp);
+    assert!(state.get_player(2).unwrap().get_hp() < other_hp);
+    let packets = drain(&mut rx);
+    assert_eq!(only(&packets, P_FE2CL_NPC_SKILL_CANCEL).len(), 1);
+    let hits = only(&packets, P_FE2CL_NPC_SKILL_HIT);
+    assert_eq!(hits.len(), 1);
+    let header = hits[0].get::<sP_FE2CL_NPC_SKILL_HIT>().unwrap();
+    assert_eq!({ header.iTargetCnt }, 1);
+}
+
+#[test]
 fn each_active_mob_skill_sends_one_result_with_the_expected_wire_size() {
     // One published NPC per distinct ActiveSkill1. Sizes exclude the packet ID and header.
     for (npc_type, skill_id, trailer) in [
@@ -977,6 +1042,10 @@ fn each_active_mob_skill_sends_one_result_with_the_expected_wire_size() {
         state.get_npc_mut(id).unwrap().target_id = Some(EntityID::Player(PC_ID));
         drain(&mut rx);
         crate::corruption::FORCED_ROLL.with(|r| r.set(Some(0)));
+        state.get_player_mut(PC_ID).unwrap().invisible = true;
+        try_active_skill(id, &mut state).unwrap();
+        assert!(drain(&mut rx).is_empty(), "hidden target, skill {skill_id}");
+        state.get_player_mut(PC_ID).unwrap().invisible = false;
         let cast = try_active_skill(id, &mut state);
         crate::corruption::FORCED_ROLL.with(|r| r.set(None));
         assert!(cast.unwrap(), "NPC {npc_type}, skill {skill_id}");

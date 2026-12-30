@@ -18,7 +18,7 @@ use super::{with_active_shard, EntityScriptContext};
 // retained targets against the same combat and visibility rules as new ones.
 fn enemy<'a>(state: &'a ShardServerState, npc: &NPC, id: EntityID) -> Option<&'a dyn Combatant> {
     let target = state.entity_map.get_entity_raw(id)?.as_combatant()?;
-    if target.is_dead() || target.get_team() == npc.get_team()
+    if target.is_dead() || target.hidden_from_mobs() || target.get_team() == npc.get_team()
         || target.get_chunk_coords().i != npc.instance_id
     {
         return None;

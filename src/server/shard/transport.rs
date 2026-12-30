@@ -1,8 +1,8 @@
 use crate::{
     chunk::InstanceID,
-    database::{db_get, DbImpl as _},
+    database::DbImpl,
     defines::*,
-    entity::{Combatant, Entity, EntityID, Player},
+    entity::{Combatant, Entity, EntityID, Player, TimeTravel},
     enums::*,
     error::*,
     helpers,
@@ -312,6 +312,7 @@ pub async fn time_to_go_warp(
     pkt: Packet,
     clients: &ClientMap<'_>,
     state: &tokio::sync::Mutex<ShardServerState>,
+    db: &impl DbImpl,
 ) -> FFResult<()> {
     let pkt: &sP_CL2FE_REQ_PC_TIME_TO_GO_WARP = pkt.get()?;
     let client = clients.get_sender();
@@ -319,7 +320,7 @@ pub async fn time_to_go_warp(
         let pc_id = client.get_player_id()?;
         let source = if pkt.iWarpID == SKIP_FUTURE {
             let uid = state.lock().await.get_player(pc_id)?.get_uid();
-            if !db_get().has_other_past_player(client.get_account_id()?, uid).await? {
+            if !db.has_other_past_player(client.get_account_id()?, uid).await? {
                 return Err(FFError::build(
                     Severity::Warning,
                     "Another character on this account must have reached the Past".into(),
@@ -377,26 +378,42 @@ pub async fn time_to_go_warp(
     })
 }
 
-fn prepare_future_skip(player: &Player) -> FFResult<(Player, Vec<Packet>)> {
-    if !player.flags.tutorial_flag || player.is_future_done() || player.get_mapnum() != ID_OVERWORLD
+fn prepare_past_arrival(player: &Player) -> FFResult<Player> {
+    if player.is_future_done() || player.get_mapnum() != tdata_get().get_warp_data(ID_TIME_MACHINE_WARP)?.map_num
         || player.get_hp() <= 0 || player.skyway_ride.is_some() || player.trade_id.is_some()
+        || (!player.in_time_lab_shortcut() && player.get_level() < FUTURE_END_LEVEL)
+        || (player.in_time_lab_shortcut() && player.get_guide() == PlayerGuide::Computress)
     {
-        return Err(FFError::build(Severity::Warning, "Cannot skip the Future here".into()));
+        return Err(FFError::build(Severity::Warning, "Cannot leave the time lab for the Past".into()));
     }
 
     // Stage both the player and the notifications. A rejected warp must not
     // leave a level, a Nano or a completed mission behind.
     let mut next = player.clone();
     let mut updates = Vec::new();
-    if player.get_level() < FUTURE_END_LEVEL {
+    for task_id in next.mission_journal.get_current_task_ids() {
+        remove_warp_task(&mut next, task_id, &mut updates)?;
+    }
+    if player.in_time_lab_shortcut() {
+        grant_future_growth(&mut next, &mut updates)?;
+    }
+    next.set_future_done();
+    next.time_travel = Some(TimeTravel::Arrival(updates));
+    // Commit any mission earned with banked FM even if the player disconnects
+    // before LOADING_COMPLETE. Only its notification waits for the new map.
+    next.set_fusion_matter(next.get_fusion_matter());
+    Ok(next)
+}
+
+fn grant_future_growth(next: &mut Player, updates: &mut Vec<Packet>) -> FFResult<()> {
+    if next.get_level() < FUTURE_END_LEVEL {
         next.set_level(FUTURE_END_LEVEL)?;
         updates.push(Packet::new(P_FE2CL_REP_PC_CHANGE_LEVEL, &sP_FE2CL_REP_PC_CHANGE_LEVEL {
-            iPC_ID: player.get_player_id(),
+            iPC_ID: next.get_player_id(),
             iPC_Level: next.get_level(),
         })?);
     }
     let tables = tdata_get();
-    let tasks = player.mission_journal.get_current_tasks();
     for level in 1..FUTURE_END_LEVEL {
         // AvatarGrowth names the mission at its starting level and the
         // awarded Nano at the following level. Buttercup belongs to the tutorial.
@@ -404,11 +421,6 @@ fn prepare_future_skip(player: &Player) -> FFResult<(Player, Vec<Packet>)> {
             FFError::build(Severity::Warning, format!("Missing growth mission at level {level}"))
         })?;
         let mission = tables.get_task_definition(start)?.mission_id;
-        for task in &tasks {
-            if task.get_task_def().mission_id == mission {
-                remove_warp_task(&mut next, task.get_task_id(), &mut updates)?;
-            }
-        }
         if !next.mission_journal.is_mission_completed(mission)? {
             next.mission_journal.set_mission_completed(mission)?;
             updates.push(Packet::new(P_FE2CL_REP_PC_MISSION_COMPLETE_SUCC,
@@ -426,7 +438,7 @@ fn prepare_future_skip(player: &Player) -> FFResult<(Player, Vec<Packet>)> {
             })?);
         }
     }
-    Ok((next, updates))
+    Ok(())
 }
 
 fn remove_warp_task(player: &mut Player, task_id: i32, updates: &mut Vec<Packet>) -> FFResult<()> {
@@ -473,6 +485,11 @@ fn do_warp(
             ));
         }
         to_past = npc.ty == TYPE_TIME_MACHINE;
+        if to_past && (npc.instance_id != state.get_player(pc_id)?.instance_id
+            || state.entity_map.get_entity_chunk(EntityID::Player(pc_id)).is_none())
+        {
+            return Err(FFError::build(Severity::Warning, "Time machine is not in the loaded lab".into()));
+        }
 
         // proximity check.
         // for some reason, the time machine NPC's range is HUGE
@@ -485,19 +502,18 @@ fn do_warp(
     }
 
     let player = state.get_player(pc_id)?;
-    let mut skip = if let WarpSource::FutureSkip(uid) = source {
+    let shortcut = matches!(source, WarpSource::FutureSkip(_));
+    if let WarpSource::FutureSkip(uid) = source {
         if player.get_uid() != uid || warp_id != ID_TIME_MACHINE_WARP
             || state.entity_map.get_entity_chunk(player.get_id()).is_none()
+            || !player.flags.tutorial_flag || player.is_future_done() || player.get_mapnum() != ID_OVERWORLD
+            || player.get_hp() <= 0 || player.skyway_ride.is_some() || player.trade_id.is_some()
         {
-            return Err(FFError::build(Severity::Warning, "Future skip requires a loaded world".into()));
+            return Err(FFError::build(Severity::Warning, "Cannot skip the Future here".into()));
         }
-        Some(prepare_future_skip(player)?)
-    } else {
-        None
-    };
+    }
     // Route 28 normally carries the whole group. Eligibility belongs to one account.
-    let group_warp = warp_data.is_group_warp && skip.is_none();
-    let player = skip.as_ref().map_or(player, |(next, _)| next);
+    let group_warp = warp_data.is_group_warp && !shortcut && !to_past;
 
     if player.get_taros() < warp_data.cost {
         return Err(FFError::build(
@@ -509,7 +525,7 @@ fn do_warp(
         ));
     }
 
-    if player.get_level() < warp_data.min_level {
+    if !shortcut && player.get_level() < warp_data.min_level {
         return Err(FFError::build(
             Severity::Warning,
             format!(
@@ -600,7 +616,8 @@ fn do_warp(
     }
 
     // good to warp
-    let player = skip.as_mut().map_or(state.get_player_mut(pc_id)?, |(next, _)| next);
+    let mut arrival = to_past.then(|| prepare_past_arrival(player)).transpose()?;
+    let player = arrival.as_mut().unwrap_or(state.get_player_mut(pc_id)?);
 
     let mut item_consumed = None;
     if let Some((item_type, item_id)) = warp_data.req_item_consumed {
@@ -625,11 +642,8 @@ fn do_warp(
         item_consumed = *item;
     }
     player.set_taros(player.get_taros() - warp_data.cost);
-    if let Some((next, updates)) = skip {
+    if let Some(next) = arrival {
         *state.get_player_mut(pc_id)? = next;
-        for update in updates {
-            client.send_payload(update);
-        }
     }
 
     let mut pc_ids_to_warp = vec![pc_id];
@@ -669,25 +683,13 @@ fn do_warp(
             map_num: warp_data.map_num,
             instance_num,
         };
-        player.instance_id = instance_id;
+        player.set_instance_id(instance_id);
+        if shortcut {
+            player.time_travel = Some(TimeTravel::Shortcut(instance_id));
+        }
 
         // force vehicle dismount
         player.vehicle_speed = None;
-
-        if to_past {
-            player.set_future_done();
-
-            // remove all active tasks
-            let mut updates = Vec::new();
-            for task_id in player.mission_journal.get_current_task_ids() {
-                remove_warp_task(player, task_id, &mut updates)?;
-            }
-            for update in updates {
-                client.send_payload(update);
-            }
-            // The first Past mission can now use FM earned in the Future.
-            player.set_fusion_matter(player.get_fusion_matter());
-        }
 
         // generic NPC warp packet for players that are warping along.
         // caller should reply with the correct packet for the initiator
@@ -753,11 +755,11 @@ mod warp_condition_tests {
     }
 
     #[test]
-    fn future_skip_preserves_existing_tuning_and_only_finishes_growth_tasks() {
+    fn future_skip_preserves_existing_tuning_and_only_completes_growth_missions() {
         let tables = tdata_init().unwrap();
         let mut player = Player::new(1, 1);
         player.set_player_id(1);
-        assert!(prepare_future_skip(&player).is_err());
+        assert!(prepare_past_arrival(&player).is_err());
         player.set_tutorial_done();
         player.set_level(2).unwrap();
         player.set_fusion_matter(57);
@@ -769,7 +771,11 @@ mod warp_condition_tests {
             assert!(player.mission_journal.start_task(tables.get_task_definition(id).unwrap().into(), 2).unwrap());
         }
 
-        let (mut next, updates) = prepare_future_skip(&player).unwrap();
+        player.instance_id.map_num = 14;
+        player.update_guide(PlayerGuide::Ben);
+        assert!(prepare_past_arrival(&player).is_err());
+        player.time_travel = Some(TimeTravel::Shortcut(player.instance_id));
+        let next = prepare_past_arrival(&player).unwrap();
         assert_eq!(player.get_level(), 2);
         assert!(player.get_nano(3).is_none());
         assert_eq!(next.get_level(), 4);
@@ -777,17 +783,18 @@ mod warp_condition_tests {
         assert_eq!(next.get_nano(2).unwrap().selected_skill, Some(skill));
         assert_eq!(next.get_nano(2).unwrap().get_stamina(), 71);
         assert!((1..=4).all(|id| next.get_nano(id).is_some()));
-        assert_eq!(next.mission_journal.get_current_task_ids(), vec![71]);
+        assert!(next.mission_journal.get_current_task_ids().is_empty());
+        let side_mission = tables.get_task_definition(71).unwrap().mission_id;
+        assert!(!next.mission_journal.is_mission_completed(side_mission).unwrap());
         for mission in [504, 512, 516] {
             assert!(next.mission_journal.is_mission_completed(mission).unwrap());
         }
+        let Some(TimeTravel::Arrival(updates)) = &next.time_travel else { panic!() };
         assert_eq!(updates.iter().filter(|p| p.id() == P_FE2CL_REP_PC_NANO_CREATE_SUCC).count(), 2);
-        assert!(!next.is_future_done());
-        assert!(prepare_future_skip(&next).unwrap().1.is_empty());
-        next.set_level(6).unwrap();
-        assert_eq!(prepare_future_skip(&next).unwrap().0.get_level(), 6);
-        next.set_future_done();
-        assert!(prepare_future_skip(&next).is_err());
+        assert!(next.is_future_done());
+        assert!(prepare_past_arrival(&next).is_err());
+        player.set_level(6).unwrap();
+        assert_eq!(prepare_past_arrival(&player).unwrap().get_level(), 6);
     }
 
     #[test]
@@ -818,10 +825,189 @@ mod warp_condition_tests {
         assert_eq!(state.get_player(1).unwrap().get_level(), 1);
         warp(&mut state, WarpSource::FutureSkip(1)).unwrap();
         assert_eq!(state.get_player(1).unwrap().get_mapnum(), 14);
-        assert_eq!(state.get_player(1).unwrap().get_level(), 4);
+        assert_eq!(state.get_player(1).unwrap().get_level(), 1);
+        assert!(state.get_player(1).unwrap().get_nano(2).is_none());
         assert_eq!(state.get_player(2).unwrap().get_mapnum(), ID_OVERWORLD);
         assert_eq!(state.get_player(2).unwrap().get_level(), 1);
         assert!(warp(&mut state, WarpSource::FutureSkip(1)).is_err());
+    }
+
+    fn select_guide(clients: &ClientMap, state: &mut ShardServerState) -> FFResult<()> {
+        let request = Packet::new(P_CL2FE_REQ_PC_CHANGE_MENTOR,
+            &sP_CL2FE_REQ_PC_CHANGE_MENTOR { iMentor: 4, ..Default::default() })?;
+        super::super::pc::pc_change_mentor(request, clients.get_sender(), state)
+    }
+
+    #[test]
+    fn guide_change_requires_the_machine_not_a_guide_of_the_same_category() {
+        tdata_init().unwrap();
+        let mut state = ShardServerState::default();
+        let position = |state: &ShardServerState, ty| {
+            let ids = state.entity_map.find_npcs(|npc| npc.ty == ty && npc.instance_id == InstanceID::default());
+            state.get_npc(ids[0]).unwrap().get_position()
+        };
+        let dexter = position(&state, 728);
+        let changer = position(&state, TYPE_GUIDE_CHANGER);
+        let (connections, _rx) = add_player(&mut state, dexter, 4);
+        let clients = ClientMap::new(1, &connections);
+        assert!(select_guide(&clients, &mut state).is_err());
+        let player = state.get_player_mut(1).unwrap();
+        assert_eq!(player.get_guide_count(), 0);
+        player.set_position(changer);
+        let chunk = player.get_chunk_coords();
+        state.entity_map.update(EntityID::Player(1), Some(chunk), false);
+        select_guide(&clients, &mut state).unwrap();
+        assert!(select_guide(&clients, &mut state).is_err());
+        assert_eq!(state.get_player(1).unwrap().get_guide_count(), 1);
+    }
+
+    #[test]
+    fn future_skip_settles_once_after_the_machine_and_only_notifies_on_past_arrival() {
+        use crate::net::ClientMessage;
+        tdata_init().unwrap();
+        let mut state = ShardServerState::default();
+        let (connections, mut rx) = add_player(&mut state, Position::new(632032, 187177, -5500), 1);
+        let clients = ClientMap::new(1, &connections);
+        let load = |state: &mut ShardServerState| {
+            let request = Packet::new(P_CL2FE_REQ_PC_LOADING_COMPLETE,
+                &sP_CL2FE_REQ_PC_LOADING_COMPLETE { iPC_ID: 1 }).unwrap();
+            pc_loading_complete(request, &clients, state).unwrap();
+        };
+        let mut rewards = || std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|msg| match msg {
+            ClientMessage::SendPacket(p) if matches!(p.id(), P_FE2CL_REP_PC_CHANGE_LEVEL |
+                P_FE2CL_REP_PC_NANO_CREATE_SUCC | P_FE2CL_REP_PC_MISSION_COMPLETE_SUCC) => Some(p.id()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        state.get_player_mut(1).unwrap().set_tutorial_done();
+        do_warp(&clients, &mut state, WarpSource::FutureSkip(1), ID_TIME_MACHINE_WARP, 4, 0, 4, 0).unwrap();
+        assert!(select_guide(&clients, &mut state).is_err());
+        load(&mut state);
+        let player = state.get_player(1).unwrap();
+        let instance = player.instance_id;
+        assert_eq!(player.get_level(), 1);
+        assert!(player.get_nano(2).is_none());
+        assert!(!player.mission_journal.is_mission_completed(504).unwrap());
+        let find = |ty| state.entity_map.find_npcs(|npc| npc.instance_id == instance && npc.ty == ty)[0];
+        let exit = find(TYPE_TIME_MACHINE);
+        let console = state.get_npc(find(TYPE_TIME_MACHINE_CONSOLE)).unwrap().get_position();
+        assert!(warp_use_npc(portal(exit, 76, None), &clients, &mut state).is_err());
+        state.get_player_mut(1).unwrap().set_position(console);
+        select_guide(&clients, &mut state).unwrap();
+        assert_eq!(state.get_player(1).unwrap().get_level(), 1);
+        assert!(rewards().is_empty());
+        warp_use_npc(portal(exit, 76, None), &clients, &mut state).unwrap();
+        assert!(warp_use_npc(portal(exit, 76, None), &clients, &mut state).is_err());
+        assert!(rewards().is_empty());
+        load(&mut state);
+        let player = state.get_player(1).unwrap();
+        assert_eq!(player.get_mapnum(), ID_OVERWORLD);
+        assert!(player.is_future_done());
+        assert_eq!(player.get_level(), 4);
+        assert!((1..=4).all(|id| player.get_nano(id).is_some()));
+        let updates = rewards();
+        assert_eq!(updates.first(), Some(&P_FE2CL_REP_PC_CHANGE_LEVEL));
+        assert_eq!(updates.iter().filter(|&&id| id == P_FE2CL_REP_PC_NANO_CREATE_SUCC).count(), 3);
+        load(&mut state);
+        assert!(rewards().is_empty());
+        assert!(do_warp(&clients, &mut state, WarpSource::FutureSkip(1), ID_TIME_MACHINE_WARP, 4, 0, 4, 0).is_err());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn future_skip_sqlite_return_and_relogin_preserve_progress_only_in_the_past() {
+        use crate::database::open_test_sqlite;
+        use std::fs;
+
+        tdata_init().unwrap();
+        fs::create_dir_all("target/time-travel").unwrap();
+        let path = format!("target/time-travel/{}.db", uuid::Uuid::new_v4());
+        let db = open_test_sqlite(&path).await;
+        let account = db.create_account("time_travel", "unused").await.unwrap();
+        let mut state = ShardServerState::default();
+        let spawn = Position::new(632032, 187177, -5500);
+        let (connections, _rx) = add_player(&mut state, spawn, 1);
+        let clients = ClientMap::new(1, &connections);
+        assert_eq!(account.id, clients.get_sender().get_account_id().unwrap());
+        let player = state.get_player_mut(1).unwrap();
+        player.first_name = "Traveler".into();
+        player.set_tutorial_done();
+        db.init_player(account.id, player).await.unwrap();
+        db.save_player(player).await.unwrap();
+        let mut veteran = Player::new(2, 1);
+        veteran.first_name = "Veteran".into();
+        db.init_player(account.id, &veteran).await.unwrap();
+        let mut shard = tokio::sync::Mutex::new(state);
+        let skip = || Packet::new(P_CL2FE_REQ_PC_TIME_TO_GO_WARP, &sP_CL2FE_REQ_PC_TIME_TO_GO_WARP {
+            iWarpID: SKIP_FUTURE, eIL1: 4, eIL2: 4, ..Default::default()
+        }).unwrap();
+        assert!(time_to_go_warp(skip(), &clients, &shard, &db).await.is_err());
+        assert_eq!(shard.get_mut().get_player(1).unwrap().get_position(), spawn);
+        veteran.set_future_done();
+        db.save_player(&veteran).await.unwrap();
+
+        // Exit normally, then disconnect after selecting a guide. Neither
+        // path reaches the Past or carries a ticket into the next instance.
+        for attempt in 0..3 {
+            time_to_go_warp(skip(), &clients, &shard, &db).await.unwrap();
+            let state = shard.get_mut();
+            let load = Packet::new(P_CL2FE_REQ_PC_LOADING_COMPLETE,
+                &sP_CL2FE_REQ_PC_LOADING_COMPLETE { iPC_ID: 1 }).unwrap();
+            pc_loading_complete(load, &clients, state).unwrap();
+            let instance = state.get_player(1).unwrap().instance_id;
+            let machine = |ty| state.entity_map.find_npcs(|npc| npc.instance_id == instance && npc.ty == ty)[0];
+            let return_gate = machine(1135);
+            let exit = machine(TYPE_TIME_MACHINE);
+            let approach = if attempt == 0 { return_gate } else { machine(TYPE_TIME_MACHINE_CONSOLE) };
+            let pos = state.get_npc(approach).unwrap().get_position();
+            state.get_player_mut(1).unwrap().set_position(pos);
+            if attempt == 0 {
+                travel(state, &clients, portal(return_gate, 29, None), ID_OVERWORLD);
+                let player = state.get_player(1).unwrap();
+                assert!(!player.in_time_lab_shortcut() && !player.is_future_done());
+                assert_eq!(player.get_level(), 1);
+                assert!(player.get_nano(2).is_none());
+                continue;
+            }
+            if attempt == 1 {
+                select_guide(&clients, state).unwrap();
+            } else {
+                // Disconnect during the transition, before LOADING_COMPLETE.
+                state.get_player_mut(1).unwrap().set_fusion_matter(6400);
+                warp_use_npc(portal(exit, 76, None), &clients, state).unwrap();
+            }
+            db.save_player(state.get_player(1).unwrap()).await.unwrap();
+            let mut restored = db.load_player(account.id, 1).await.unwrap().unwrap();
+            assert!(restored.time_travel.is_none());
+            assert_eq!(restored.get_guide(), PlayerGuide::Ben);
+            assert_eq!(restored.get_guide_count(), 1);
+            assert_eq!(restored.is_future_done(), attempt == 2);
+            assert_eq!(restored.get_level(), if attempt == 2 { 4 } else { 1 });
+            assert_eq!(restored.get_nano(2).is_some(), attempt == 2);
+            if attempt == 2 {
+                assert_eq!(restored.get_fusion_matter(), 6400);
+                assert_eq!(restored.mission_journal.get_current_task_ids(), [1135]);
+            }
+            let destination = tdata_get().get_warp_data(if attempt == 2 { 76 } else { 29 }).unwrap().pos;
+            assert_eq!(restored.get_position(), destination);
+            restored.set_player_id(1);
+            restored.set_client(clients.get_sender().clone());
+            let chunk = restored.get_chunk_coords();
+            *state.get_player_mut(1).unwrap() = restored;
+            state.entity_map.update(EntityID::Player(1), Some(chunk), false);
+        }
+        assert!(time_to_go_warp(skip(), &clients, &shard, &db).await.is_err());
+        assert!(db.has_other_past_player(account.id, 2).await.unwrap());
+        drop(db);
+        // Windows can keep SQLite worker handles open briefly after dropping the pool.
+        for attempt in 0..50 {
+            match fs::remove_file(&path) {
+                Ok(()) => break,
+                Err(e) if attempt < 49 && e.raw_os_error() == Some(32) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("Failed to remove {path:?}: {e}"),
+            }
+        }
     }
 
     fn portal(npc: i32, warp: i32, payment: Option<usize>) -> Packet {

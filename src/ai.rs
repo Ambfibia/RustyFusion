@@ -112,7 +112,11 @@ pub fn try_active_skill(npc_id: i32, state: &mut ShardServerState) -> FFResult<b
     }
     let skill = tdata_get().get_skill(attack.skill_id)?;
     let player = state.get_player(target)?;
-    if player.is_dead() || skill.get_buff_id().is_some_and(|buff| player.has_buff(buff, None)) { return Ok(true); }
+    if player.is_dead() || player.hidden_from_mobs()
+        || skill.get_buff_id().is_some_and(|buff| player.has_buff(buff, None))
+    {
+        return Ok(true);
+    }
     let position = player.get_position();
     let results = skills::do_skill(EntityID::NPC(npc_id), &[EntityID::Player(target)], skill, 0, state)?;
     crate::eruption::broadcast_hit(npc_id, attack.skill_id, position, skill.skill_type as i32, results, state)?;

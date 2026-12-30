@@ -31,6 +31,8 @@ pub const ID_OVERWORLD: u32 = 0;
 pub const ID_GUMBALL: i16 = 119;
 
 pub const TYPE_NANO_MACHINE: i32 = 640;
+pub const TYPE_GUIDE_CHANGER: i32 = 3035;
+pub const TYPE_TIME_MACHINE_CONSOLE: i32 = 1175;
 pub const TYPE_TIME_MACHINE: i32 = 1425;
 pub const TYPE_SLIDER: i32 = 1;
 

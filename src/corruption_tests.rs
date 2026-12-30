@@ -523,6 +523,13 @@ fn stun_and_sleep_cancel_the_windup() {
 }
 
 #[test]
+fn mob_invisibility_cancels_corruption_during_windup() {
+    assert_cancelled(2_000_000_226, |state| {
+        state.get_player_mut(PC_ID).unwrap().invisible = true;
+    });
+}
+
+#[test]
 fn losing_the_target_cancels_the_windup() {
     // target died
     assert_cancelled(2_000_000_213, |state| {

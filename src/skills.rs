@@ -779,6 +779,9 @@ pub fn do_basic_attack(
             );
             continue;
         }
+        if npc_vs_player_attack.is_some() && target.hidden_from_mobs() {
+            continue;
+        }
         let (attack, difficulty) = match (npc_vs_player_attack, escort_attack, target_id) {
             (Some(attack), _, EntityID::Player(_)) => (attack, Some(0)),
             (_, Some(attack), EntityID::NPC(_)) => (attack, Some(0)),
@@ -1042,6 +1045,9 @@ pub fn do_skill(
             }
         };
 
+        if matches!(caster_id, EntityID::NPC(_)) && target.hidden_from_mobs() {
+            continue;
+        }
         // Group resurrection is the one skill that's supposed to hit a dead
         // target. (Plain Phoenix is a buff that revives its holder later.)
         let revives = matches!(skill.skill_type, SkillType::PhoenixGroup);

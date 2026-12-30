@@ -303,6 +303,48 @@ fn follow_commands_respect_existing_ai_and_target() {
 }
 
 #[test]
+fn mob_invisibility_requires_gm_and_only_toggles_the_sender() {
+    let mut f = fixture(31, 1);
+    let clients = ClientMap::new(1, &f.clients);
+    let packet = |id| {
+        Packet::new(
+            P_CL2FE_GM_REQ_PC_SPECIAL_STATE_SWITCH,
+            &sP_CL2FE_GM_REQ_PC_SPECIAL_STATE_SWITCH {
+                iPC_ID: id,
+                iSpecialStateFlag: crate::defines::CN_SPECIAL_STATE_FLAG__INVISIBLE as i8,
+            },
+        )
+        .unwrap()
+    };
+    let switch = super::gm::gm_pc_special_state_switch;
+    assert!(switch(packet(1), &clients, &mut f.state).is_err());
+    f.state.get_player_mut(1).unwrap().perms = 30;
+    assert!(switch(packet(2), &clients, &mut f.state).is_err());
+    assert!(drain(&mut f.rx).is_empty() && drain(&mut f.observer_rx).is_empty());
+    f.state.get_player_mut(1).unwrap().in_menu = true;
+    for (invisible, mask) in [(true, 18), (false, 16)] {
+        switch(packet(1), &clients, &mut f.state).unwrap();
+        let gm = f.state.get_player(1).unwrap();
+        let observer = f.state.get_player(2).unwrap();
+        assert_eq!(gm.hidden_from_mobs(), invisible);
+        assert!(!observer.hidden_from_mobs());
+        assert!(gm.visible_to(observer));
+        let reply = drain(&mut f.rx);
+        // The local player receives both the nearby broadcast and its own acknowledgement.
+        assert_eq!(reply.len(), 2);
+        assert_eq!(reply[0].id(), P_FE2CL_PC_SPECIAL_STATE_CHANGE);
+        assert_eq!(reply[1].id(), P_FE2CL_REP_PC_SPECIAL_STATE_SWITCH_SUCC);
+        let change = drain(&mut f.observer_rx);
+        assert_eq!(change.len(), 1);
+        assert_eq!(change[0].id(), P_FE2CL_PC_SPECIAL_STATE_CHANGE);
+        for packet in reply.iter().chain(&change) {
+            let ack = packet.get::<sP_FE2CL_REP_PC_SPECIAL_STATE_SWITCH_SUCC>().unwrap();
+            assert_eq!((ack.iPC_ID, ack.iReqSpecialStateFlag, ack.iSpecialState), (1, 2, mask));
+        }
+    }
+}
+
+#[test]
 fn speed_and_jump_confirm_local_values_only_with_developer_access() {
     let mut f = fixture(50, 1);
     let clients = ClientMap::new(1, &f.clients);

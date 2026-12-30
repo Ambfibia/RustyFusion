@@ -29,6 +29,12 @@ fn fixture() -> (ShardServerState, FFClient, Rx) {
 fn request(npc: i32) -> Packet {
     Packet::new(P_CL2FE_REQ_REGIST_RXCOM, &sP_CL2FE_REQ_REGIST_RXCOM { iNPCID: npc }).unwrap()
 }
+fn carry_recall(state: &mut ShardServerState) {
+    let player = state.get_player_mut(1).unwrap();
+    player.unlock_nano(9).unwrap();
+    player.tune_nano(9, Some(25)).unwrap();
+    player.change_nano(1, Some(9)).unwrap();
+}
 fn reply(rx: &mut Rx, id: PacketID) -> Packet {
     std::iter::from_fn(|| rx.try_recv().ok()).find_map(|m| match m {
         ClientMessage::SendPacket(p) if p.id() == id => Some(p), _ => None,
@@ -78,8 +84,35 @@ fn warp_away_preserves_living_hp_and_nanos_and_only_xcom_revives() {
 }
 
 #[test]
+fn recall_registration_requires_a_carried_nano_tuned_for_recall() {
+    let (mut state, client, mut rx) = fixture();
+    for step in 0..3 {
+        if step == 1 {
+            let player = state.get_player_mut(1).unwrap();
+            player.unlock_nano(9).unwrap();
+            player.tune_nano(9, Some(25)).unwrap();
+        }
+        if step == 2 {
+            let player = state.get_player_mut(1).unwrap();
+            player.change_nano(2, Some(9)).unwrap();
+            player.tune_nano(9, Some(26)).unwrap();
+        }
+        assert!(recall_register(request(569), &client, &mut state).is_err());
+        reply(&mut rx, P_FE2CL_REP_REGIST_RXCOM_FAIL);
+        assert!(state.get_player(1).unwrap().get_recall_point().is_none());
+    }
+    state.get_player_mut(1).unwrap().tune_nano(9, Some(25)).unwrap();
+    recall_register(request(569), &client, &mut state).unwrap();
+    reply(&mut rx, P_FE2CL_REP_REGIST_RXCOM);
+    state.get_player_mut(1).unwrap().change_nano(2, None).unwrap();
+    assert!(recall_register(request(570), &client, &mut state).is_err());
+    assert_eq!(state.get_player(1).unwrap().get_recall_point().unwrap().npc_id, 569);
+}
+
+#[test]
 fn recall_ack_selects_npc_identity_and_registration_replaces_only_recall_target() {
     let (mut state, client, mut rx) = fixture();
+    carry_recall(&mut state);
     let pre = state.get_player(1).unwrap().get_pre_warp().clone();
     for id in [569, 569, 570] {
         recall_register(request(id), &client, &mut state).unwrap();
@@ -99,6 +132,7 @@ fn recall_ack_selects_npc_identity_and_registration_replaces_only_recall_target(
 fn recall_rejections_preserve_last_registration_and_return_fail() {
     for case in ["missing", "wrong_type", "far", "map", "copy", "hidden", "disabled", "dead", "overworld", "trailing", "short"] {
         let (mut state, client, mut rx) = fixture();
+        carry_recall(&mut state);
         recall_register(request(569), &client, &mut state).unwrap();
         reply(&mut rx, P_FE2CL_REP_REGIST_RXCOM);
         let accepted = state.get_player(1).unwrap().get_recall_point().unwrap();
@@ -132,6 +166,7 @@ fn recall_rejections_preserve_last_registration_and_return_fail() {
 #[test]
 fn recall_skill_uses_registered_point_and_expires_on_instance_change() {
     let (mut state, client, mut rx) = fixture();
+    carry_recall(&mut state);
     let skill = tdata_get().get_skill(25).unwrap();
     let origin = state.get_player(1).unwrap().get_position();
     let moved = Position { x: origin.x + 400, ..origin };

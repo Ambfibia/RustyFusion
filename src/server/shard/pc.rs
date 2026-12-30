@@ -10,7 +10,7 @@ use crate::{
     config::config_get,
     database::{db_get, DbImpl as _},
     defines::*,
-    entity::{Combatant, Entity, EntityID, Player},
+    entity::{Combatant, Entity, EntityID, Player, TimeTravel},
     enums::*,
     error::*,
     helpers,
@@ -325,6 +325,13 @@ pub fn pc_loading_complete(
     state.entity_map.update(player.get_id(), Some(chunk), true);
     let client = clients.get_sender();
     client.send_packet(P_FE2CL_REP_PC_LOADING_COMPLETE_SUCC, &resp);
+    let player = state.get_player_mut(pc_id)?;
+    if let Some(TimeTravel::Arrival(updates)) = &mut player.time_travel {
+        for update in updates.drain(..) {
+            client.send_payload(update);
+        }
+        player.time_travel = None;
+    }
     state.entity_map.editor.sync_missions(client)?;
 
     // map info sync
@@ -822,15 +829,34 @@ pub fn pc_change_mentor(
 ) -> FFResult<()> {
     let pkt: &sP_CL2FE_REQ_PC_CHANGE_MENTOR = pkt.get()?;
     (|| {
-        let player = state.get_player_mut(client.get_player_id()?)?;
-        if player.get_level() < 4 {
+        let pc_id = client.get_player_id()?;
+        let pc = EntityID::Player(pc_id);
+        let guide: PlayerGuide = pkt.iMentor.try_into()?;
+        // 0104 carries only the chosen guide, not the source NPC. Check the
+        // actual machine nearby. Dexter and the Guide Changer share category 19.
+        let neighbors = state.entity_map.get_around_entity(pc);
+        let player = state.get_player(pc_id)?;
+        let at_machine = neighbors.into_iter().any(|id| {
+            let EntityID::NPC(npc_id) = id else { return false; };
+            let Ok(npc) = state.get_npc(npc_id) else { return false; };
+            let allowed = match npc.ty {
+                TYPE_GUIDE_CHANGER => player.get_level() >= FUTURE_END_LEVEL,
+                TYPE_TIME_MACHINE_CONSOLE => !player.is_future_done()
+                    && (player.get_level() >= FUTURE_END_LEVEL || player.in_time_lab_shortcut()),
+                _ => false,
+            };
+            allowed && npc.interactable && !npc.is_dead()
+                && state.entity_map.validate_proximity(&[pc, id], RANGE_INTERACT).is_ok()
+        });
+        if !at_machine || player.is_dead() || guide == PlayerGuide::Computress || guide == player.get_guide() {
             return Err(FFError::build(
                 Severity::Warning,
-                "Player tried to change mentor before level 4".to_string(),
+                "Guide selection requires an eligible player at a guide machine".to_string(),
             ));
         }
 
-        let guide_count = player.update_guide(pkt.iMentor.try_into()?);
+        let player = state.get_player_mut(pc_id)?;
+        let guide_count = player.update_guide(guide);
 
         let resp = sP_FE2CL_REP_PC_CHANGE_MENTOR_SUCC {
             iMentor: pkt.iMentor,

@@ -581,6 +581,15 @@ impl BuddyList {
     }
 }
 
+// Neither a shortcut ticket nor the outgoing arrival notifications survive logout.
+// Saving in the lab returns to the pre-warp position. Saving in the Past
+// already includes the committed rewards.
+#[derive(Debug, Clone)]
+pub(crate) enum TimeTravel {
+    Shortcut(InstanceID),
+    Arrival(Vec<Packet>),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Player {
     pub recent_barks:HashMap<(i32,i32),Instant>,
@@ -643,6 +652,7 @@ pub struct Player {
     pub group_id: Option<Uuid>,
     pub group_offered_to: Option<i32>,
     pub vehicle_speed: Option<i32>,
+    pub(crate) time_travel: Option<TimeTravel>,
     pre_warp_data: PreWarpData,
     recall_point: Option<RecallPoint>,
 }
@@ -733,6 +743,9 @@ impl Player {
 
     pub fn set_instance_id(&mut self, instance_id: InstanceID) {
         if self.instance_id != instance_id {
+            if self.in_time_lab_shortcut() {
+                self.time_travel = None;
+            }
             self.clear_recall_point();
             self.clear_projectiles();
         }
@@ -1581,6 +1594,10 @@ impl Player {
         self.flags.payzone_flag
     }
 
+    pub(crate) fn in_time_lab_shortcut(&self) -> bool {
+        matches!(self.time_travel, Some(TimeTravel::Shortcut(instance)) if instance == self.instance_id)
+    }
+
     pub fn set_taros(&mut self, taros: u32) -> u32 {
         self.taros = clamp(taros, 0, PC_CANDY_MAX);
         self.taros
@@ -1679,7 +1696,11 @@ impl Player {
                         .unwrap_or(unused!()),
                 };
 
-                client.send_packet(P_FE2CL_REP_PC_TASK_START_SUCC, &pkt);
+                if let Some(TimeTravel::Arrival(updates)) = &mut self.time_travel {
+                    updates.push(Packet::new(P_FE2CL_REP_PC_TASK_START_SUCC, &pkt).unwrap());
+                } else {
+                    client.send_packet(P_FE2CL_REP_PC_TASK_START_SUCC, &pkt);
+                }
             }
         }
 
@@ -2333,8 +2354,12 @@ impl Combatant for Player {
         CharType::Player
     }
 
+    fn hidden_from_mobs(&self) -> bool {
+        self.invisible
+    }
+
     fn get_aggro_factor(&self) -> f32 {
-        if self.invisible {
+        if self.hidden_from_mobs() {
             0.0
         } else if self.has_buff(BuffID::UpStealth, None) {
             // OpenFusion MobAI reduces sight range during acquisition only.
@@ -2391,7 +2416,10 @@ impl Combatant for Player {
     }
 
     fn take_damage(&mut self, damage: i32, source: Option<EntityID>) -> i32 {
-        if self.invulnerable || self.buffs.has_buff(BuffID::Invulnerable, None) {
+        // A mob's periodic damage can outlive its original target lock.
+        if self.invulnerable || self.buffs.has_buff(BuffID::Invulnerable, None)
+            || (self.hidden_from_mobs() && matches!(source, Some(EntityID::NPC(_))))
+        {
             return 0;
         }
 

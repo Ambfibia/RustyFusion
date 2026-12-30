@@ -69,6 +69,11 @@ pub trait Combatant: Entity {
     fn get_team(&self) -> CombatantTeam;
     fn get_char_type(&self) -> CharType;
     fn get_aggro_factor(&self) -> f32;
+    // Unlike Nano stealth, GM invisibility also breaks an existing lock and
+    // excludes the player from area attacks already in flight.
+    fn hidden_from_mobs(&self) -> bool {
+        false
+    }
     fn in_aggro_range(&self, distance: u32, range: u32) -> bool {
         let factor = self.get_aggro_factor();
         factor > 0.0 && distance <= (range as f32 * factor) as u32

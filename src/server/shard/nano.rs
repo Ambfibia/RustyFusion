@@ -28,7 +28,11 @@ pub fn recall_register(pkt: Packet, client: &FFClient, state: &mut ShardServerSt
         )?;
         let player = state.get_player(pc_id)?;
         let npc = state.get_npc(request.iNPCID)?;
-        if player.is_dead() || player.instance_id.map_num == ID_OVERWORLD || npc.is_dead()
+        let carries_recall = (0..SIZEOF_NANO_CARRY_SLOT as usize)
+            .filter_map(|slot| player.get_equipped_nano_id(slot))
+            .filter_map(|id| player.get_nano(id)?.get_skill())
+            .any(|skill| matches!(skill.skill_type, SkillType::Recall | SkillType::RecallGroup));
+        if !carries_recall || player.is_dead() || player.instance_id.map_num == ID_OVERWORLD || npc.is_dead()
             || !npc.interactable || tdata_get().get_npc_stats(npc.ty)?.service_category != 17 {
             return Err(FFError::build(Severity::Warning, "Unavailable Recall Point".into()));
         }

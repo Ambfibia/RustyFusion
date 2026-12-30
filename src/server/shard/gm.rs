@@ -213,6 +213,12 @@ pub fn gm_pc_special_state_switch(
     let client = clients.get_sender();
     let pc_id = helpers::validate_perms(client, state, CN_ACCOUNT_LEVEL__GM as i16)?;
     let pkt: &sP_CL2FE_GM_REQ_PC_SPECIAL_STATE_SWITCH = pkt.get()?;
+    if pkt.iPC_ID != pc_id {
+        return Err(FFError::build(
+            Severity::Warning,
+            "GM special state can only be switched for the sender".into(),
+        ));
+    }
 
     let player = state.get_player_mut(pc_id)?;
 

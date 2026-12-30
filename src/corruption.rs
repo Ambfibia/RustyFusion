@@ -138,7 +138,7 @@ pub fn try_begin(npc_id: i32, state: &mut ShardServerState) -> FFResult<bool> {
     let Ok(player) = state.get_player(pc_id) else {
         return Ok(false);
     };
-    if player.is_dead() || player.invulnerable {
+    if player.is_dead() || player.invulnerable || player.hidden_from_mobs() {
         return Ok(false);
     }
     let target_pos = player.get_position();
@@ -196,6 +196,7 @@ pub fn is_interrupted(npc_id: i32, state: &ShardServerState) -> bool {
     let origin = npc.combat_origin.unwrap_or(npc.spawn_position);
     player.is_dead()
         || player.invulnerable
+        || player.hidden_from_mobs()
         || player.get_chunk_coords().i != npc.get_chunk_coords().i
         || npc.get_position().distance_to(&origin) > stats.combat_range
         || player.get_position().distance_to(&origin) > stats.combat_range
