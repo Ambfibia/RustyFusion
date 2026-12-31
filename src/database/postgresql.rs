@@ -110,15 +110,18 @@ impl PostgresDatabase {
 
         Self::exec(&mut db_client, "create_redeemed_codes", &[]).await?;
         Self::exec(&mut db_client,"create_native_mission_state",&[]).await?;
-        let has_count: bool = db_client
+        let columns = db_client
             .query_one(
-                "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'players'::regclass AND attname = 'mentorcount' AND NOT attisdropped)",
+                "SELECT bool_or(attname = 'mentorcount'), bool_or(attname = 'playeronly')
+                 FROM pg_attribute WHERE attrelid = 'players'::regclass AND NOT attisdropped",
                 &[],
             )
-            .await?
-            .get(0);
-        if !has_count {
+            .await?;
+        if !columns.get::<_, bool>(0) {
             Self::exec(&mut db_client, "migrate_mentor_count", &[]).await?;
+        }
+        if !columns.get::<_, bool>(1) {
+            Self::exec(&mut db_client, "migrate_player_only", &[]).await?;
         }
         Ok(Self {
             pool,
@@ -337,10 +340,10 @@ impl PostgresDatabase {
             &[
                 &pc_uid,
                 &(style.body as Int),
-                &(style.eye_color as Int),
+                &style.eye_color,
                 &(style.face_style as Int),
                 &(style.gender as Int),
-                &(style.hair_color as Int),
+                &style.hair_color,
                 &(style.hair_style as Int),
                 &(style.height as Int),
                 &(style.skin_color as Int),
@@ -445,9 +448,9 @@ impl PostgresDatabase {
                 gender: row.get::<_, Int>("Gender") as i8,
                 face_style: row.get::<_, Int>("FaceStyle") as i8,
                 hair_style: row.get::<_, Int>("HairStyle") as i8,
-                hair_color: row.get::<_, Int>("HairColor") as i8,
+                hair_color: row.get::<_, Int>("HairColor"),
                 skin_color: row.get::<_, Int>("SkinColor") as i8,
-                eye_color: row.get::<_, Int>("EyeColor") as i8,
+                eye_color: row.get::<_, Int>("EyeColor"),
                 height: row.get::<_, Int>("Height") as i8,
                 body: row.get::<_, Int>("Body") as i8,
             })
@@ -589,9 +592,10 @@ impl PostgresDatabase {
             log_if_failed(Self::load_blocks(client, &mut player).await);
         }
 
-        let perms: Int = row.get("AccountLevel");
-        player.perms = perms as i16;
-
+        player.set_character_permissions(
+            row.get::<_, Int>("AccountLevel") as i16,
+            row.get::<_, Int>("PlayerOnly") != 0,
+        );
         Ok(player)
     }
 
@@ -614,9 +618,9 @@ impl PostgresDatabase {
             gender: row.get::<_, Int>("Gender") as i8,
             face_style: row.get::<_, Int>("FaceStyle") as i8,
             hair_style: row.get::<_, Int>("HairStyle") as i8,
-            hair_color: row.get::<_, Int>("HairColor") as i8,
+            hair_color: row.get::<_, Int>("HairColor"),
             skin_color: row.get::<_, Int>("SkinColor") as i8,
-            eye_color: row.get::<_, Int>("EyeColor") as i8,
+            eye_color: row.get::<_, Int>("EyeColor"),
             height: row.get::<_, Int>("Height") as i8,
             body: row.get::<_, Int>("Body") as i8,
         };
@@ -783,6 +787,7 @@ impl DbImpl for PostgresDatabase {
                     .completed_mission_flags
                     .to_bytes()
                     .as_slice(),
+                &Int::from(player.player_only),
                 //
                 &player.get_uid(),
             ],
@@ -802,10 +807,10 @@ impl DbImpl for PostgresDatabase {
             &[
                 &player.get_uid(),
                 &(style.body as Int),
-                &(style.eye_color as Int),
+                &style.eye_color,
                 &(style.face_style as Int),
                 &(style.gender as Int),
-                &(style.hair_color as Int),
+                &style.hair_color,
                 &(style.hair_style as Int),
                 &(style.height as Int),
                 &(style.skin_color as Int),

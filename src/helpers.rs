@@ -273,7 +273,7 @@ pub fn send_system_message(client: &FFClient, msg: &str) -> FFResult<()> {
     Ok(())
 }
 
-pub fn give_defeat_rewards(player: &mut Player, defeated_type: i32, rng: &mut ThreadRng) {
+fn give_defeat_rewards(player: &mut Player, defeated_type: i32, radar: bool, rng: &mut ThreadRng) {
     let active_task_id = player.mission_journal.get_active_task_id().unwrap_or(0);
     let client = player.get_client().unwrap();
     let mut item_rewards = Vec::new();
@@ -356,9 +356,25 @@ pub fn give_defeat_rewards(player: &mut Player, defeated_type: i32, rng: &mut Th
     let mut gained_fm = 0;
     let mut gained_potions = 0;
     let mut gained_boosts = 0;
-    match tdata_get()
-        .get_mob_reward(defeated_type)
-        .and_then(|mut reward| {if let Some(items)=tdata_get().economy_loot(crate::tabledata_contracts::economy::LootCategory::Mob,defeated_type,player)?{reward.items=items;}Ok(reward)})
+    let tables = tdata_get();
+    let reward = if radar {
+        tables.get_radar_reward(defeated_type, player.get_free_slots(ItemLocation::Inven) > 0)
+    } else {
+        tables.get_mob_reward(defeated_type).map(|reward| (reward, false))
+    };
+    match reward
+        .and_then(|(mut reward, guaranteed_crate)| {
+            if !guaranteed_crate {
+                let category = crate::tabledata_contracts::economy::LootCategory::Mob;
+                if let Some(mut items) = tables.economy_loot(category, defeated_type, player)? {
+                    if radar {
+                        items.retain(|item| item.ty != ItemType::Chest);
+                    }
+                    reward.items = items;
+                }
+            }
+            Ok(reward)
+        })
         .map(|r| r.with_rates(&player.effective_reward_data()))
     {
         Ok(reward) => {
@@ -416,8 +432,9 @@ pub fn on_mob_defeated(
 ) -> FFResult<()> {
     let defeated_type = state.get_npc(npc_id).unwrap().ty;
     if let EntityID::Player(pc_id) = defeater_id {
+        let radar = Player::claim_radar_reward(state, pc_id, npc_id);
         let player = state.get_player_mut(pc_id)?;
-        give_defeat_rewards(player, defeated_type, rng);
+        give_defeat_rewards(player, defeated_type, radar, rng);
     }
 
     let defeater = state.get_combatant(defeater_id)?;
@@ -430,9 +447,11 @@ pub fn on_mob_defeated(
                     // already rewarded
                     continue;
                 }
-                let player = state.get_player_mut(member_pc_id).unwrap();
+                let player = state.get_player(member_pc_id).unwrap();
                 if player.get_position().distance_to(&position) < RANGE_GROUP_PARTICIPATE {
-                    give_defeat_rewards(player, defeated_type, rng);
+                    let radar = Player::claim_radar_reward(state, member_pc_id, npc_id);
+                    let player = state.get_player_mut(member_pc_id)?;
+                    give_defeat_rewards(player, defeated_type, radar, rng);
                 }
             }
         }

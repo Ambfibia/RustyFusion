@@ -443,6 +443,7 @@ fn grant_future_growth(next: &mut Player, updates: &mut Vec<Packet>) -> FFResult
 
 fn remove_warp_task(player: &mut Player, task_id: i32, updates: &mut Vec<Packet>) -> FFResult<()> {
     let task = player.mission_journal.remove_task(task_id)?;
+    player.native_stage.editor_missions.remove(&task.get_task_def().mission_id);
     for &item in &task.get_task_def().delete_qitems {
         if player.get_quest_item_count(item) == 0 {
             continue;

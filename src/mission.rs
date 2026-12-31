@@ -107,6 +107,22 @@ impl Task {
             .unwrap()
     }
 
+    pub(crate) fn outgoing_task_id(&self) -> Option<i32> {
+        let definition = self.get_task_def();
+        if self.completed {
+            self.completion_branch
+                .and_then(|index| definition.stage.completions.get(index))
+                .map(|branch| branch.next_task)
+                .or(definition.succ_task_id)
+        } else if self.failed {
+            self.escort_pickup
+                .map(|pickup| pickup.approach_task)
+                .or(definition.fail_task_id)
+        } else {
+            None
+        }
+    }
+
     pub fn get_remaining_enemy_defeats(&self) -> [usize; 3] {
         let task_def = self.get_task_def();
         let enemy_types = task_def.obj_enemy_id_ordering.as_slice();
@@ -295,27 +311,13 @@ impl MissionJournal {
             // first task in the mission, no prereq
             return true;
         }
-        for running_task in self.get_task_iter() {
-            let running_task_def = running_task.get_task_def();
-            let next=running_task.completion_branch.and_then(|i|running_task_def.stage.completions.get(i)).map(|c|c.next_task).or(running_task_def.succ_task_id);
-            if next == Some(task_def.task_id) && running_task.completed {
-                // previous task is completed
-                return true;
-            }
-        }
-        false
+        self.get_task_iter()
+            .any(|task| task.completed && task.outgoing_task_id() == Some(task_def.task_id))
     }
 
     pub fn check_failed_previous_task(&self, task_def: &TaskDefinition) -> bool {
-        for running_task in self.get_task_iter() {
-            let retry = running_task.escort_pickup.map(|pickup| pickup.approach_task)
-                .or(running_task.get_task_def().fail_task_id);
-            if running_task.failed && retry == Some(task_def.task_id) {
-                // previous task is failed
-                return true;
-            }
-        }
-        false
+        self.get_task_iter()
+            .any(|task| task.failed && task.outgoing_task_id() == Some(task_def.task_id))
     }
 
     pub fn start_task(&mut self, task: Task, player_level: i16) -> FFResult<bool> {

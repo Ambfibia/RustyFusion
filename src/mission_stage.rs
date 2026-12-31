@@ -12,7 +12,7 @@ use crate::{
 use crate::tabledata_contracts::mission_stage::Conditions;
 use crate::tabledata_contracts::mission_stage::{NpcRoute, NpcVisibility, RouteFinish};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub fn conditions_allowed(player: &crate::entity::Player, conditions: &Conditions) -> bool {
     conditions.allows(
         i32::from(player.get_level()),
@@ -58,6 +58,9 @@ pub fn resume_branches(client: &crate::net::FFClient, player: &crate::entity::Pl
 #[serde(default)]
 pub struct PlayerStage {
     pub branches: BTreeMap<i32, usize>,
+    // A restart is authorized for this run only. A failed stage can still have a retry.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) editor_missions: BTreeSet<i32>,
     pub actors: Vec<Actor>,
     pub visibility: Vec<Visibility>,
 }

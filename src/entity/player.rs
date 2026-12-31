@@ -37,6 +37,7 @@ use crate::{
 use uuid::Uuid;
 #[path = "player/inventory_actions.rs"]
 mod inventory_actions;
+mod radar;
 #[cfg(test)]
 #[path = "player/mission_tests.rs"]
 mod mission_tests;
@@ -56,9 +57,9 @@ pub struct PlayerStyle {
     pub gender: i8,
     pub face_style: i8,
     pub hair_style: i8,
-    pub hair_color: i8,
+    pub hair_color: i32,
     pub skin_color: i8,
-    pub eye_color: i8,
+    pub eye_color: i32,
     pub height: i8,
     pub body: i8,
 }
@@ -84,6 +85,40 @@ impl StylePalette {
     const FEMALE_HAIR_STYLE: RangeInclusive<i8> = 25..=45;
 }
 
+impl PlayerStyle {
+    // The integer columns keep indexed colors intact. The tag also distinguishes
+    // RGB black and very dark blues from the original palette indices.
+    const RGB: i32 = 0x01000000;
+    const HAIR_RGB: i8 = 0x10;
+    const EYE_RGB: i8 = 0x20;
+
+    pub(crate) fn to_wire(self) -> sPCStyle {
+        let mut wire = sPCStyle {
+            iGender: self.gender,
+            iFaceStyle: self.face_style,
+            iHairStyle: self.hair_style,
+            iHairColor: self.hair_color as i8,
+            iSkinColor: self.skin_color,
+            iEyeColor: self.eye_color as i8,
+            iHeight: self.height,
+            iBody: self.body,
+            ..Default::default()
+        };
+        // Use the two halves of the unused iClass word to keep the 76-byte layout.
+        if self.hair_color >> 24 == 1 {
+            wire.iBody |= Self::HAIR_RGB;
+            wire.iHairColor = (self.hair_color >> 16) as i8;
+            wire.iClass |= self.hair_color & 0xffff;
+        }
+        if self.eye_color >> 24 == 1 {
+            wire.iBody |= Self::EYE_RGB;
+            wire.iEyeColor = (self.eye_color >> 16) as i8;
+            wire.iClass |= self.eye_color << 16;
+        }
+        wire
+    }
+}
+
 impl TryFrom<sPCStyle> for PlayerStyle {
     type Error = FFError;
 
@@ -95,19 +130,27 @@ impl TryFrom<sPCStyle> for PlayerStyle {
             )
         };
 
-        if !StylePalette::BODY.contains(&style.iBody) {
+        let body = style.iBody & !(Self::HAIR_RGB | Self::EYE_RGB);
+        let hair_rgb = style.iBody & Self::HAIR_RGB != 0;
+        let eye_rgb = style.iBody & Self::EYE_RGB != 0;
+        if !StylePalette::BODY.contains(&body) {
             return Err(bad("body", style.iBody));
         }
-        if !StylePalette::EYE_COLOR.contains(&style.iEyeColor)
-            && (matches!(style.iFaceStyle, 13 | 14)
-                || !StylePalette::CUSTOM_COLOR.contains(&style.iEyeColor))
-        {
+        let valid_eye = if matches!(style.iFaceStyle, 13 | 14) {
+            !eye_rgb && StylePalette::EYE_COLOR.contains(&style.iEyeColor)
+        } else {
+            eye_rgb
+                || StylePalette::EYE_COLOR.contains(&style.iEyeColor)
+                || StylePalette::CUSTOM_COLOR.contains(&style.iEyeColor)
+        };
+        if !valid_eye {
             return Err(bad("eye color", style.iEyeColor));
         }
         if !StylePalette::GENDER.contains(&style.iGender) {
             return Err(bad("gender", style.iGender));
         }
-        if !StylePalette::HAIR_COLOR.contains(&style.iHairColor)
+        if !hair_rgb
+            && !StylePalette::HAIR_COLOR.contains(&style.iHairColor)
             && !StylePalette::CUSTOM_COLOR.contains(&style.iHairColor)
         {
             return Err(bad("hair color", style.iHairColor));
@@ -134,15 +177,22 @@ impl TryFrom<sPCStyle> for PlayerStyle {
             return Err(bad("hair style", style.iHairStyle));
         }
 
+        let color = |byte: i8, rgb: bool, low: i32| {
+            if rgb {
+                Self::RGB | (i32::from(byte as u8) << 16) | (low & 0xffff)
+            } else {
+                i32::from(byte)
+            }
+        };
         Ok(Self {
             gender: style.iGender,
             face_style: style.iFaceStyle,
             hair_style: style.iHairStyle,
-            hair_color: style.iHairColor,
+            hair_color: color(style.iHairColor, hair_rgb, style.iClass),
             skin_color: style.iSkinColor,
-            eye_color: style.iEyeColor,
+            eye_color: color(style.iEyeColor, eye_rgb, style.iClass >> 16),
             height: style.iHeight,
-            body: style.iBody,
+            body,
         })
     }
 }
@@ -603,6 +653,7 @@ pub struct Player {
     pub last_name: String,
     client: Option<FFClient>,
     pub perms: i16,
+    pub(crate) player_only: bool,
     pub user_view:bool,
     pub native_stage:crate::mission_stage::PlayerStage,
     pub npc_visibility:HashMap<i32,bool>,
@@ -618,6 +669,7 @@ pub struct Player {
     position: Position,
     rotation: i32,
     buffs: BuffContainer,
+    radar: radar::Radar,
     pub instance_id: InstanceID,
     pub style: Option<PlayerStyle>,
     pub flags: PlayerFlags,
@@ -652,6 +704,8 @@ pub struct Player {
     pub group_id: Option<Uuid>,
     pub group_offered_to: Option<i32>,
     pub vehicle_speed: Option<i32>,
+    pub(crate) vehicle_ready_at: Option<Instant>,
+    pub(crate) vehicle_moved_at: Option<Instant>,
     pub(crate) time_travel: Option<TimeTravel>,
     pre_warp_data: PreWarpData,
     recall_point: Option<RecallPoint>,
@@ -668,6 +722,17 @@ impl Player {
             perms: CN_ACCOUNT_LEVEL__USER as i16,
             ..Default::default()
         }
+    }
+
+    // Store only the per-character restriction. Privileges always come from
+    // the current account, so revoking administrator access affects every slot.
+    pub(crate) fn set_character_permissions(&mut self, account_level: i16, player_only: bool) {
+        self.player_only = player_only;
+        self.perms = if player_only {
+            CN_ACCOUNT_LEVEL__USER as i16
+        } else {
+            account_level
+        };
     }
 
     pub(crate) fn matches_exchange(&self, before: &Player) -> bool {
@@ -713,15 +778,7 @@ impl Player {
             iNameCheck: self.flags.name_check as i8,
             szFirstName: util::encode_utf16(&self.first_name).unwrap(),
             szLastName: util::encode_utf16(&self.last_name).unwrap(),
-            iGender: style.gender,
-            iFaceStyle: style.face_style,
-            iHairStyle: style.hair_style,
-            iHairColor: style.hair_color,
-            iSkinColor: style.skin_color,
-            iEyeColor: style.eye_color,
-            iHeight: style.height,
-            iBody: style.body,
-            iClass: unused!(),
+            ..style.to_wire()
         }
     }
 
@@ -748,6 +805,7 @@ impl Player {
             }
             self.clear_recall_point();
             self.clear_projectiles();
+            self.clear_radar_target();
         }
         self.instance_id = instance_id;
     }
@@ -974,7 +1032,7 @@ impl Player {
 
     pub fn get_load_data(&self) -> sPCLoadData2CL {
         sPCLoadData2CL {
-            iUserLevel: self.perms, // native account level; every privileged request is still validated
+            iUserLevel: self.perms, // effective character permissions
             PCStyle: self.get_style(),
             PCStyle2: self.get_style_2(),
             iLevel: self.level,
@@ -2241,6 +2299,7 @@ impl Player {
         crate::mission_stage::tick_player(state,pc_id);
         let player_eid = EntityID::Player(pc_id);
         if state.get_player(pc_id).unwrap().is_dead() {
+            state.get_player_mut(pc_id).unwrap().clear_radar_target();
             return;
         }
 
@@ -2285,6 +2344,7 @@ impl Player {
             transmit = true;
         }
 
+        Self::tick_radar(state, pc_id, Instant::now());
         if !transmit {
             return;
         }
@@ -2360,9 +2420,14 @@ impl Combatant for Player {
 
     fn get_aggro_factor(&self) -> f32 {
         if self.hidden_from_mobs() {
-            0.0
-        } else if self.has_buff(BuffID::UpStealth, None) {
-            // OpenFusion MobAI reduces sight range during acquisition only.
+            return 0.0;
+        }
+        // Movement normally arrives every 100 ms. A stalled stream without a
+        // final STOP must not keep a stationary rider hidden indefinitely.
+        let riding = self.vehicle_speed.is_some()
+            && self.vehicle_moved_at.is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+        if riding || self.has_buff(BuffID::UpStealth, None) {
+            // Both reduce sight during target acquisition only and do not stack.
             1.0 / 3.0
         } else {
             1.0
@@ -2491,6 +2556,7 @@ impl Entity for Player {
 
     fn set_position(&mut self, pos: Position) {
         self.position = pos;
+        self.vehicle_moved_at = None;
     }
 
     fn set_rotation(&mut self, rotation: i32) {

@@ -28,6 +28,14 @@ static USERNAME_REGEX: LazyLock<Regex> =
 static PASSWORD_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[a-zA-Z0-9!@#$%^&*()_+]{8,32}").unwrap());
 
+// Bit 6 in SAVE_CHAR_NAME's slot requests an ordinary character. No client
+// field can grant authority above the account's own permissions.
+const PLAYER_ONLY_SLOT_FLAG: i8 = 0x40;
+
+fn can_choose_character_privileges(level: i16) -> bool {
+    level <= CN_ACCOUNT_LEVEL__DEVELOPER as i16
+}
+
 pub async fn login(
     pkt: Packet,
     client: &FFClient,
@@ -250,7 +258,7 @@ Password must be 8-32 characters long and contain only letters, numbers, or spec
         let resp = sP_LS2CL_REP_LOGIN_SUCC {
             iCharCount: players.len() as i8,
             iSlotNum: last_player_slot as i8,
-            iTempForPacking4: unused!(),
+            iTempForPacking4: i8::from(can_choose_character_privileges(account.account_level)),
             uiSvrTime: util::get_timestamp_ms(time),
             szID: pkt.szID,
             iPaymentFlag: 1,  // all accounts have a subscription
@@ -397,9 +405,17 @@ async fn reserve_name(
     state: &mut LoginServerState,
     db: &impl DbImpl,
 ) -> FFResult<sP_LS2CL_REP_SAVE_CHAR_NAME_SUCC> {
+    let account_level = state.get_account_level(acc_id)?;
+    let player_only = pkt.iSlotNum & PLAYER_ONLY_SLOT_FLAG != 0;
+    if player_only && !can_choose_character_privileges(account_level) {
+        return Err(FFError::build(
+            Severity::Warning,
+            "Character privilege selection unavailable".to_string(),
+        ));
+    }
     let players = state.get_players_mut(acc_id)?;
     let pc_uid = util::get_uid();
-    let slot_num = pkt.iSlotNum as usize;
+    let slot_num = (pkt.iSlotNum & !PLAYER_ONLY_SLOT_FLAG) as usize;
     if !(1..=4).contains(&slot_num) || players.values().any(|p| p.get_slot_num() == slot_num) {
         return Err(FFError::build(
             Severity::Warning,
@@ -414,6 +430,7 @@ async fn reserve_name(
     }
 
     let mut player = Player::new(pc_uid, slot_num);
+    player.set_character_permissions(account_level, player_only);
     let first_name = util::parse_utf16(&pkt.szFirstName)?;
     let last_name = util::parse_utf16(&pkt.szLastName)?;
 
@@ -440,7 +457,7 @@ async fn reserve_name(
     let style = &player.get_style();
     let resp = sP_LS2CL_REP_SAVE_CHAR_NAME_SUCC {
         iPC_UID: pc_uid,
-        iSlotNum: pkt.iSlotNum,
+        iSlotNum: slot_num as i8,
         iGender: style.iGender,
         szFirstName: style.szFirstName,
         szLastName: style.szLastName,
@@ -680,6 +697,67 @@ pub fn shard_select(
 
 #[cfg(all(test, feature = "sqlite"))]
 #[tokio::test]
+async fn character_permissions_follow_the_account_unless_restricted_at_reservation() {
+    crate::tabledata::tdata_init().unwrap();
+    let db = crate::database::open_test_sqlite(":memory:").await;
+    let mut state = LoginServerState::default();
+    let account = db.create_account("creator", "test").await.unwrap();
+    let acc_id = account.id;
+    assert!(can_choose_character_privileges(account.account_level));
+    assert!(can_choose_character_privileges(50));
+    assert!(!can_choose_character_privileges(51));
+    state.start_session(account, std::iter::empty(), 1);
+    let request = |slot, name: &str| sP_CL2LS_REQ_SAVE_CHAR_NAME {
+        iSlotNum: slot,
+        iGender: 1,
+        iFNCode: 1,
+        szFirstName: util::encode_utf16(name).unwrap(),
+        ..Default::default()
+    };
+    let regular = reserve_name(
+        &request(1 | PLAYER_ONLY_SLOT_FLAG, "Regular"),
+        acc_id,
+        &mut state,
+        &db,
+    )
+    .await
+    .unwrap();
+    assert_eq!(regular.iSlotNum, 1);
+    let privileged = reserve_name(&request(2, "Admin"), acc_id, &mut state, &db)
+        .await
+        .unwrap();
+    let ordinary_uid = regular.iPC_UID;
+    let admin_uid = privileged.iPC_UID;
+    let character = db.load_player(acc_id, ordinary_uid).await.unwrap().unwrap();
+    assert_eq!(character.get_load_data().iUserLevel, 99);
+    assert!(character.player_only);
+    db.save_player(&character).await.unwrap();
+    for level in [30, 99] {
+        db.change_account_level(acc_id, level).await.unwrap();
+        let roster = db.load_players(acc_id).await.unwrap();
+        assert_eq!(roster.len(), 2);
+        let permissions = |uid| roster.iter().find(|p| p.get_uid() == uid).unwrap().perms;
+        assert_eq!(permissions(ordinary_uid), 99);
+        assert_eq!(permissions(admin_uid), level as i16);
+    }
+
+    let user = db.create_account("ordinary", "test").await.unwrap();
+    let user_id = user.id;
+    state.start_session(user, std::iter::empty(), 1);
+    for invalid in [PLAYER_ONLY_SLOT_FLAG | 1, 0x21, 0, 5] {
+        assert!(reserve_name(&request(invalid, "Invalid"), user_id, &mut state, &db)
+            .await
+            .is_err());
+    }
+    assert!(db.load_players(user_id).await.unwrap().is_empty());
+    reserve_name(&request(1, "Valid"), user_id, &mut state, &db)
+        .await
+        .unwrap();
+    assert_eq!(db.load_players(user_id).await.unwrap()[0].perms, 99);
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+#[tokio::test]
 async fn creation_failures_are_retryable_on_the_same_login() {
     use crate::net::{ClientMessage, ClientMetadata};
 
@@ -790,13 +868,23 @@ async fn creation_failures_are_retryable_on_the_same_login() {
             .is_none());
     }
 
-    char_create(create(valid, 34), &client, &mut state, &db)
+    let mut rgb = valid;
+    rgb.iBody |= 0x30;
+    rgb.iHairColor = 0;
+    rgb.iEyeColor = -1;
+    rgb.iClass = 0xffff0000u32 as i32;
+    char_create(create(rgb, 34), &client, &mut state, &db)
         .await
         .unwrap();
-    reply(P_LS2CL_REP_CHAR_CREATE_SUCC)
+    let created = reply(P_LS2CL_REP_CHAR_CREATE_SUCC);
+    let response = created
         .get::<sP_LS2CL_REP_CHAR_CREATE_SUCC>()
         .unwrap();
+    assert_eq!(response.sPC_Style.iClass, rgb.iClass);
+    assert_eq!(response.sPC_Style.iBody, rgb.iBody);
     let loaded = db.load_player(account_id, uid).await.unwrap().unwrap();
-    assert!(loaded.style.is_some());
+    let style = loaded.style.unwrap();
+    assert_eq!((style.hair_color, style.eye_color), (0x1000000, 0x1ffffff));
+    assert_eq!(style.body, valid.iBody);
     assert_eq!(loaded.get_equipped().iter().flatten().count(), 3);
 }

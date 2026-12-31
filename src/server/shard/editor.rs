@@ -960,6 +960,115 @@ mod tests {
         assert!(encode(P_CL2FE_WORLD_EDIT, &json!({"padding":"x".repeat(4092)})).is_err());
     }
 
+    fn start_next_task(client: &FFClient, state: &mut ShardServerState, task: i32) -> FFResult<()> {
+        let request = sP_CL2FE_REQ_PC_TASK_START {
+            iTaskNum: task,
+            iNPC_ID: 0,
+            iEscortNPC_ID: 0,
+        };
+        crate::server::shard::mission::task_start(
+            Packet::new(P_CL2FE_REQ_PC_TASK_START, &request)?,
+            client,
+            state,
+        )
+    }
+
+    #[test]
+    fn editor_mission_follows_only_earned_stages_without_rechecking_offer_requirements() {
+        use crate::net::{packet::sP_CL2FE_REQ_PC_TASK_END, ClientMap};
+        use crate::server::shard::mission;
+
+        let (mut state, clients, _rx) = fixture();
+        let client = &clients[&1];
+        let mut contacts = HashMap::new();
+        for ty in [701, 713, 707] {
+            let point = Placement {
+                ty,
+                key: ty.to_string(),
+                x: 340000,
+                y: 220000,
+                z: -5100,
+                ..Default::default()
+            };
+            spawn(&mut state, &point, 1, false).unwrap();
+            let EntityID::NPC(id) = state.entity_map.editor.live[&(1, point.key)].ids[0] else {
+                panic!("expected an NPC");
+            };
+            contacts.insert(ty, id);
+        }
+        let end = |state: &mut ShardServerState, task, contact| {
+            let request = sP_CL2FE_REQ_PC_TASK_END {
+                iTaskNum: task,
+                iNPC_ID: contacts[&contact],
+                iEscortNPC_ID: 0,
+                iBox1Choice: 0,
+                iBox2Choice: 0,
+            };
+            mission::task_end(
+                Packet::new(P_CL2FE_REQ_PC_TASK_END, &request)?,
+                &ClientMap::new(1, &clients),
+                state,
+            )
+        };
+
+        // All three delivery stages repeat the level 7 and mission 3 prerequisites.
+        // The editor starts the first one on a fresh level 1 character.
+        execute(request(json!({"action":"start","mission":4})), client, &mut state).unwrap();
+        assert_eq!(state.get_player(1).unwrap().get_quest_item_count(34), 1);
+        assert!(start_next_task(client, &mut state, 45).is_err());
+        assert!(end(&mut state, 44, 707).is_err());
+        end(&mut state, 44, 713).unwrap();
+        assert!(start_next_task(client, &mut state, 46).is_err());
+        state.get_player_mut(1).unwrap().perms = 99;
+        assert!(start_next_task(client, &mut state, 45).is_err());
+        state.get_player_mut(1).unwrap().perms = 50;
+        start_next_task(client, &mut state, 45).unwrap();
+        let player = state.get_player_mut(1).unwrap();
+        let saved = player.native_stage.serialize().unwrap();
+        player.native_stage = crate::mission_stage::PlayerStage::load(&saved).unwrap();
+        end(&mut state, 45, 707).unwrap();
+        start_next_task(client, &mut state, 46).unwrap();
+        end(&mut state, 46, 701).unwrap();
+        assert!(end(&mut state, 46, 701).is_err());
+        let player = state.get_player(1).unwrap();
+        assert_eq!(player.get_quest_item_count(34), 0);
+        assert!(player.native_stage.editor_missions.is_empty());
+        assert!(player.mission_journal.is_mission_completed(4).unwrap());
+        assert!(!player.mission_journal.is_mission_completed(3).unwrap());
+    }
+
+    #[test]
+    fn editor_retry_survives_stage_reset_but_not_abandonment() {
+        use crate::net::packet::sP_CL2FE_REQ_PC_TASK_STOP;
+        use crate::server::shard::mission;
+
+        let (mut state, clients, _rx) = fixture();
+        let client = &clients[&1];
+        restart(&mut state, client, 1, 5).unwrap();
+        for (from, to) in [(25, 26), (26, 500)] {
+            let journal = &mut state.get_player_mut(1).unwrap().mission_journal;
+            journal.complete_task(from).unwrap();
+            start_next_task(client, &mut state, to).unwrap();
+        }
+        let journal = &mut state.get_player_mut(1).unwrap().mission_journal;
+        journal.fail_task(500, crate::error::codes::TaskEndErr::TimeLimitExceeded).unwrap();
+        crate::mission_stage::reset(&mut state, 1, 5);
+        assert!(start_next_task(client, &mut state, 26).is_err());
+        start_next_task(client, &mut state, 27).unwrap();
+        let stop = sP_CL2FE_REQ_PC_TASK_STOP { iTaskNum: 27 };
+        let packet = Packet::new(P_CL2FE_REQ_PC_TASK_STOP, &stop).unwrap();
+        mission::task_stop(packet, client, &mut state).unwrap();
+        let player = state.get_player_mut(1).unwrap();
+        assert!(player.native_stage.editor_missions.is_empty());
+
+        // A normally acquired mission on the same developer account gets no exemption.
+        let first = tdata_get().get_task_definition(25).unwrap();
+        let level = player.get_level();
+        player.mission_journal.start_task(first.into(), level).unwrap();
+        player.mission_journal.complete_task(25).unwrap();
+        assert!(start_next_task(client, &mut state, 26).is_err());
+    }
+
     #[test]
     fn editor_restarts_completed_missions_at_giver_and_rejects_full_journals_atomically() {
         let (mut state, clients, _) = fixture();

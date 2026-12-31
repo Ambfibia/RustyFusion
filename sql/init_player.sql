@@ -12,7 +12,8 @@ INSERT INTO players (
     hp,
     skywaylocationflag,
     firstuseflag,
-    quests
+    quests,
+    playeronly
 )
 VALUES (
     $1,
@@ -28,7 +29,8 @@ VALUES (
     $11,
     $12,
     $13,
-    $14
+    $14,
+    $15
 );
 
 INSERT INTO appearances (

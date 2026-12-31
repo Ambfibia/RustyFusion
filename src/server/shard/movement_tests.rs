@@ -132,6 +132,7 @@ fn mounting_recalls_the_active_nano_only_after_vehicle_validation() {
             Some(Item::new(ItemType::Vehicle, ID_KND_HOVERBOARD)),
         )
         .unwrap();
+    let started = Instant::now();
     pc_vehicle_on(&sender, &mut state).unwrap();
     let player = state.get_player(1).unwrap();
     assert!(player.vehicle_speed.is_some());
@@ -151,6 +152,101 @@ fn mounting_recalls_the_active_nano_only_after_vehicle_validation() {
     let recall = observed[0].get::<sP_FE2CL_NANO_ACTIVE>().unwrap();
     assert_eq!({ recall.Nano.iID }, 0);
     assert_eq!({ recall.iConditionBitFlag }, player.get_condition_bit_flag());
+
+    // Dismounting is immediate. A rejected remount must neither reset the
+    // deadline nor recall a new companion or publish a state change.
+    let ready = player.vehicle_ready_at.unwrap();
+    assert!(ready >= started + Duration::from_secs(5));
+    assert!(ready <= Instant::now() + Duration::from_secs(5));
+    pc_vehicle_off(&sender, &mut state).unwrap();
+    assert!(state.get_player_mut(1).unwrap().activate_nano(0).unwrap());
+    packets(&mut rx);
+    packets(&mut peer_rx);
+    assert!(pc_vehicle_on(&sender, &mut state).is_err());
+    let player = state.get_player_mut(1).unwrap();
+    assert_eq!(player.vehicle_ready_at, Some(ready));
+    assert_eq!(player.vehicle_speed, None);
+    assert_eq!(player.get_active_nano_slot(), Some(0));
+    assert_eq!(packets(&mut rx)[0].id(), P_FE2CL_PC_VEHICLE_ON_FAIL);
+    assert!(packets(&mut peer_rx).is_empty());
+    player.vehicle_ready_at = Some(Instant::now());
+    pc_vehicle_on(&sender, &mut state).unwrap();
+    assert!(state.get_player(1).unwrap().vehicle_speed.is_some());
+}
+
+#[test]
+fn mob_sight_is_reduced_only_during_actual_vehicle_travel() {
+    use crate::item::Item;
+
+    tdata_init().unwrap();
+    let mut state = ShardServerState::default();
+    state.entity_map = EntityMap::default();
+    let start = Position::new(200_000, 200_000, 0);
+    let (owner, _rx) = place_player(&mut state, 1, start);
+    let connections = HashMap::from([(1, owner)]);
+    let sender = ClientMap::new(1, &connections);
+    state.get_player_mut(1).unwrap()
+        .set_item(
+            ItemLocation::Equip,
+            EQUIP_SLOT_VEHICLE as usize,
+            Some(Item::new(ItemType::Vehicle, ID_KND_HOVERBOARD)),
+        )
+        .unwrap();
+    let drive = |state: &mut ShardServerState, x: i32| {
+        let movement = sP_CL2FE_REQ_PC_MOVE {
+            iX: x, iY: start.y, iSpeed: 1000, cKeyValue: 0,
+            ..Default::default()
+        };
+        pc_move(
+            Packet::new(P_CL2FE_REQ_PC_MOVE, &movement).unwrap(),
+            &sender, state, SystemTime::now(),
+        ).unwrap();
+    };
+    let visible = |state: &ShardServerState, distance| {
+        state.get_player(1).unwrap().in_aggro_range(distance, 400)
+    };
+
+    drive(&mut state, start.x + 10);
+    assert!(visible(&state, 400), "on foot");
+    pc_vehicle_on(&sender, &mut state).unwrap();
+    assert!(visible(&state, 400), "mounted but stationary");
+    drive(&mut state, -1);
+    assert!(visible(&state, 400), "rejected movement");
+    drive(&mut state, start.x + 110);
+    assert!(visible(&state, 133));
+    assert!(!visible(&state, 134), "coasting without input");
+    drive(&mut state, start.x + 110);
+    assert!(visible(&state, 400), "no displacement despite reported speed");
+
+    let jump = sP_CL2FE_REQ_PC_JUMP {
+        iX: start.x + 110, iY: start.y + 100, iZ: 30,
+        ..Default::default()
+    };
+    pc_jump(
+        Packet::new(P_CL2FE_REQ_PC_JUMP, &jump).unwrap(),
+        &sender, &mut state, SystemTime::now(),
+    ).unwrap();
+    assert!(!visible(&state, 134), "jump while riding");
+    let stop = sP_CL2FE_REQ_PC_STOP {
+        iX: start.x + 110, iY: start.y + 105, ..Default::default()
+    };
+    pc_stop(
+        Packet::new(P_CL2FE_REQ_PC_STOP, &stop).unwrap(),
+        &sender, &mut state, SystemTime::now(),
+    ).unwrap();
+    assert!(visible(&state, 400), "STOP with a final position correction");
+    assert!(!visible(&state, 401));
+
+    drive(&mut state, start.x + 210);
+    state.get_player_mut(1).unwrap().vehicle_moved_at = Some(Instant::now() - Duration::from_secs(1));
+    assert!(visible(&state, 400), "movement stream stalled");
+    drive(&mut state, start.x + 310);
+    assert!(!visible(&state, 134));
+    pc_vehicle_off(&sender, &mut state).unwrap();
+    assert!(visible(&state, 400), "dismounted");
+    state.get_player_mut(1).unwrap().vehicle_ready_at = None;
+    pc_vehicle_on(&sender, &mut state).unwrap();
+    assert!(visible(&state, 400), "remount cannot inherit previous motion");
 }
 
 #[test]

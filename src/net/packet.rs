@@ -716,6 +716,8 @@ pub enum PacketID {
     P_FE2CL_NPC_SPEECH = 0x31000140,
     P_FE2CL_WORLD_EDIT_REPLY = 0x31000150,
     P_FE2CL_MISSION_EDIT = 0x31000151,
+    P_FE2CL_WORLD_TIME = 0x31000152,
+    P_FE2CL_RADAR_TARGET = 0x31000153,
     P_FE2CL_NPC_MAP_INVALIDATE = 0x31000141,
     P_FE2CL_MISSION_PAGE = 0x31000148,
     P_FE2CL_REP_PRESENT_NPC_TYPES = 0x31000137, // 822083895
@@ -1296,6 +1298,24 @@ impl Default for sP_FE2CL_NPC_SELF_EFFECT {
         }
     }
 }
+
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct sP_FE2CL_WORLD_TIME {
+    pub elapsed_ms: i32,
+}
+impl FFPacket for sP_FE2CL_WORLD_TIME {}
+
+/// Private to one player. Four zeroes remove the marker.
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct sP_FE2CL_RADAR_TARGET {
+    pub iNPC_ID: i32,
+    pub iX: i32,
+    pub iY: i32,
+    pub iZ: i32,
+}
+impl FFPacket for sP_FE2CL_RADAR_TARGET {}
 
 /// Streams the nano book to the client in chunks of 10. The client sizes its
 /// nano array from `bookSize`, which lets us exceed the 37 nanos the

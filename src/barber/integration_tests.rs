@@ -155,12 +155,60 @@ fn creation_style_validates_the_face_set_and_eye_palette_for_each_gender() {
                 assert_eq!(
                     result.ok().map(|s| (s.face_style, s.eye_color)),
                     (allowed && ((1..=10).contains(&eye)
-                        || (face < 13 && (55..=126).contains(&eye)))).then_some((face, eye)),
+                        || (face < 13 && (55..=126).contains(&eye)))).then_some((face, i32::from(eye))),
                     "gender {gender}, face {face}, eye {eye}"
                 );
             }
         }
     }
+}
+
+#[test]
+fn rgb_palette_shares_the_0104_style_layout_with_indexed_colors() {
+    for (hair, eyes, hair_byte, eye_byte, body, class) in [
+        (55, 126, 55, 126, 2, 0),
+        (0x1000000, 0x1ffffff, 0, 255, 0x32, 0xffff0000u32),
+        (0x1ffffff, 0x1000000, 255, 0, 0x32, 0x0000ffff),
+        (0x1918b24, 10, 0x91, 10, 0x12, 0x00008b24),
+        (54, 0x1000001, 54, 0, 0x22, 0x00010000),
+        (0x1123456, 0x1abcdef, 0x12, 0xab, 0x32, 0xcdef3456),
+    ] {
+        let style = PlayerStyle {
+            hair_color: hair,
+            eye_color: eyes,
+            body: 2,
+            ..Default::default()
+        };
+        let mut wire = style.to_wire();
+        assert_eq!((wire.iHairColor as u8, wire.iEyeColor as u8), (hair_byte, eye_byte));
+        assert_eq!((wire.iBody, wire.iClass as u32), (body, class));
+        let decoded = PlayerStyle::try_from(wire).unwrap();
+        assert_eq!((decoded.body, decoded.hair_color, decoded.eye_color), (2, hair, eyes));
+        wire.iFaceStyle = 13;
+        assert_eq!(PlayerStyle::try_from(wire).is_ok(), eyes == 10);
+        wire.iFaceStyle = 1;
+        wire.iBody |= 4;
+        assert!(PlayerStyle::try_from(wire).is_err());
+    }
+}
+
+#[test]
+fn barber_charges_for_changes_to_low_rgb_bytes_and_broadcasts_both_tints() {
+    let (mut state, clients, mut owner, mut observer) = fixture();
+    let prices = quote(&mut state, &clients, &mut owner);
+    let player = state.get_player_mut(1).unwrap();
+    player.style.as_mut().unwrap().hair_color = 0x1123455;
+    player.style.as_mut().unwrap().eye_color = 0x1abcdef;
+    let mut draft = player.get_style();
+    draft.iClass = 0xcdef3456u32 as i32;
+    submit(&mut state, &clients, draft).unwrap();
+    let receipt = *drain(&mut owner)[0].get::<BarberReply>().unwrap();
+    assert_eq!(receipt.error, 0);
+    assert_eq!(receipt.taros, 1_000 - prices.hair_color_cost);
+    let seen = drain(&mut observer);
+    let update = seen.iter().find(|p| p.id() == P_FE2CL_PC_CHANGE_STYLE).unwrap();
+    let style = PlayerStyle::try_from(update.get::<BarberStyleBroadcast>().unwrap().style).unwrap();
+    assert_eq!((style.hair_color, style.eye_color), (0x1123456, 0x1abcdef));
 }
 
 #[test]

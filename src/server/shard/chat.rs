@@ -1285,6 +1285,11 @@ mod commands {
             );
             }
 
+            // A restricted character hides its owner's real account level.
+            // Never authorize account changes against that weaker level.
+            if target_player.player_only {
+                return send_system_message(client, "This character is restricted to player access.");
+            }
             target_player.perms = new_perms;
             log_if_failed(send_system_message(
                 client,

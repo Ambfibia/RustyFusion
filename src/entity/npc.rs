@@ -49,6 +49,7 @@ pub struct NPC {
     pub team: CombatantTeam,
     pub target_id: Option<EntityID>,
     pub last_attacked_by: Option<EntityID>,
+    pub(crate) died_at: Option<Instant>,
     pub invulnerable: bool,
     pub retreating: bool,
     pub instance_id: InstanceID,
@@ -115,6 +116,7 @@ impl NPC {
             team: stats.team,
             target_id: None,
             last_attacked_by: None,
+            died_at: None,
             invulnerable: false,
             retreating: false,
             instance_id,
@@ -221,7 +223,13 @@ impl NPC {
     }
 
     pub(crate) fn send_settings(&self, client: &FFClient, hidden: bool) {
-        let flags = i32::from(hidden) | (i32::from(self.map_icon) << 1) | (i32::from(!self.interactable) << 2);
+        self.send_view_settings(client, hidden, false);
+    }
+
+    fn send_view_settings(&self, client: &FFClient, hidden: bool, scenery: bool) {
+        let flags = i32::from(hidden)
+            | (i32::from(self.map_icon && !scenery) << 1)
+            | (i32::from(!self.interactable || scenery) << 2);
         client.send_packet(P_FE2CL_NPC_EDITOR_SETTINGS, &crate::net::packet::NpcEditorSettings {
             id: self.id, flags, scale: self.scale,
         });
@@ -287,7 +295,7 @@ impl NPC {
 
             state
                 .entity_map
-                .for_each_around(npc_eid, |c| c.send_packet(P_FE2CL_NPC_MOVE, &pkt));
+                .for_each_npc_viewer(npc_eid, |c| c.send_packet(P_FE2CL_NPC_MOVE, &pkt));
         }
     }
 
@@ -437,12 +445,15 @@ impl Entity for NPC {
         if self.private_owner.is_some_and(|owner|owner!=player.get_player_id()){return false;}
         self.ordinary_visible(player)||(!player.user_view&&player.perms<=crate::defines::CN_ACCOUNT_LEVEL__GM as i16&&self.private_owner.is_none())
     }
-    fn send_enter_for(&self,client:&FFClient,observer:&dyn Entity){
-        self.send_enter(client);
-        if let Some(player)=observer.as_any().downcast_ref::<super::Player>(){
-            let hidden=!self.ordinary_visible(player);
-            if hidden != self.hidden { self.send_settings(client, hidden); }
-        }
+    fn send_enter_for(&self, client: &FFClient, observer: &dyn Entity) {
+        let Some(player) = observer.as_any().downcast_ref::<super::Player>() else {
+            return self.send_enter(client);
+        };
+        let pkt = sP_FE2CL_NPC_ENTER {
+            NPCAppearanceData: self.get_appearance_data(),
+        };
+        client.send_packet(P_FE2CL_NPC_ENTER, &pkt);
+        self.send_view_settings(client, !self.ordinary_visible(player), self.instance_id != player.instance_id);
     }
 
     fn send_exit(&self, client: &FFClient) {
@@ -586,6 +597,9 @@ impl Combatant for NPC {
 
         let init_hp = self.hp;
         self.hp = clamp_min(self.hp - damage, 0);
+        if init_hp > 0 && self.hp == 0 {
+            self.died_at = Some(Instant::now());
+        }
         init_hp - self.hp
     }
 
@@ -611,6 +625,7 @@ impl Combatant for NPC {
 
     fn reset(&mut self) {
         self.last_attacked_by = None;
+        self.died_at = None;
         self.target_id = None;
         self.combat_origin = None;
         self.retreating = false;

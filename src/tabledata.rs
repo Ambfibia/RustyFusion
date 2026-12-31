@@ -190,6 +190,7 @@ struct WorldNameDataContainer {
 struct InstanceData {
     warp_data: HashMap<i32, WarpData>,
     map_data: HashMap<u32, MapData>,
+    infected_by_square: HashMap<(i32, i32), u32>,
 }
 
 struct NanoData {
@@ -287,6 +288,30 @@ struct CrateDropChance {
     DropChance: i32,
     DropChanceTotal: i32,
     CrateTypeDropWeights: Vec<i32>,
+}
+
+impl CrateDropChance {
+    fn radar_weights(&self) -> Option<[i32; 5]> {
+        // Level crates are ordered ETC, Standard, Special, Sooper, Sooper Dooper.
+        // Use percentage points of the whole pool, not percentages of each tier.
+        let weights: [i32; 5] = self.CrateTypeDropWeights.as_slice().try_into().ok()?;
+        let total = weights.iter().try_fold(0i32, |sum, &w| sum.checked_add(w))?;
+        if total <= 0 || total > i32::MAX / 100 || weights[1] * 100 < total * 8 {
+            return None;
+        }
+        let mut adjusted = weights.map(|weight| weight * 100);
+        adjusted[1] -= total * 8;
+        adjusted[3] += total * 5;
+        adjusted[4] += total * 3;
+        Some(adjusted)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RadarBonus {
+    Taros,
+    FusionMatter,
+    Crate,
 }
 
 #[derive(Debug, Deserialize)]
@@ -448,6 +473,11 @@ impl TableData {
             path_data: load_path_data().map_err(|e| format!("Error loading path data: {}", e))?,
             egg_data: load_egg_data().map_err(|e| format!("Error loading egg data: {}", e))?,
         };
+        // The original 3x3 tutorial district is no longer streamed in the overworld.
+        if let Some(landings) = data.unstable_landings.get_mut(&ID_OVERWORLD) {
+            let tutorial = 0..3 * crate::chunk::MAP_SQUARE_SIZE;
+            landings.retain(|p| !(tutorial.contains(&p.x) && tutorial.contains(&p.y)));
+        }
         // Some seasonal shops ship before their rewards. Filter the catalog
         // once so both the wire listing and the purchase check exclude them.
         let drops = &data.drop_data;
@@ -952,27 +982,77 @@ impl TableData {
         Ok(pool[util::weighted_rand(&item_weights)].item)
     }
 
-    pub fn get_mob_reward(&self, mob_type: i32) -> FFResult<Reward> {
-        let mut rng = thread_rng();
-        let mut reward = Reward::new(RewardCategory::Combat);
-
-        let mapping = self
-            .drop_data
-            .mob_drop_data
-            .get(&mob_type)
-            .ok_or(FFError::build(
+    fn mob_drop(&self, mob_type: i32) -> FFResult<&MobDrop> {
+        let mapping = self.drop_data.mob_drop_data.get(&mob_type).ok_or_else(|| {
+            FFError::build(
                 Severity::Warning,
                 format!("No mob drop data for mob type {}", mob_type),
-            ))?;
+            )
+        })?;
 
-        let mob_drop = self
-            .drop_data
-            .mob_drops
-            .get(&mapping.MobDropID)
-            .ok_or(FFError::build(
+        self.drop_data.mob_drops.get(&mapping.MobDropID).ok_or_else(|| {
+            FFError::build(
                 Severity::Warning,
                 format!("No mob drop for mob drop id {}", mapping.MobDropID),
-            ))?;
+            )
+        })
+    }
+
+    // Some boss tables contain a fixed chest and no currency. Multiplying
+    // zero would silently lose the guaranteed reward on two rolls out of three.
+    fn radar_drop(&self, mob_type: i32) -> Option<&MobDrop> {
+        let drop = self.mob_drop(mob_type).ok()?;
+        let data = &self.drop_data;
+        let amounts = data.misc_drop_types.get(&drop.MiscDropTypeID)?;
+        let misc = data.misc_drop_chances.get(&drop.MiscDropChanceID)?;
+        let crates = &data.crate_drop_types.get(&drop.CrateDropTypeID)?.CrateIDs;
+        let chance = data.crate_drop_chances.get(&drop.CrateDropChanceID)?;
+        let weights = &chance.CrateTypeDropWeights;
+        let total = weights.iter().try_fold(0i32, |sum, &w| sum.checked_add(w))?;
+        (amounts.TaroAmount > 0
+            && amounts.FMAmount > 0
+            && misc.TaroDropChanceTotal > 0
+            && misc.FMDropChanceTotal > 0
+            && misc.PotionDropChanceTotal > 0
+            && misc.BoostDropChanceTotal > 0
+            && chance.DropChanceTotal > 0
+            && total > 0
+            && weights.iter().all(|&w| w >= 0)
+            && crates.len() == weights.len()
+            && crates.iter().all(|id| {
+                (1..=i16::MAX as i32).contains(id) && data.crate_data.contains_key(id)
+            }))
+            .then_some(drop)
+    }
+
+    pub(crate) fn can_roll_radar(&self, mob_type: i32) -> bool {
+        self.radar_drop(mob_type).is_some()
+    }
+
+    /// The flag protects a guaranteed chest from ordinary loot overrides.
+    pub(crate) fn get_radar_reward(&self, mob_type: i32, room_for_crate: bool) -> FFResult<(Reward, bool)> {
+        let drop = self.radar_drop(mob_type).ok_or_else(|| {
+            FFError::build(Severity::Warning, format!("No Radar rewards for mob type {mob_type}"))
+        })?;
+        // Ordinary item drops are discarded when the bag is full. Always pay
+        // the Radar bonus by rolling only currencies if the chest cannot fit.
+        let choices = if room_for_crate { 3 } else { 2 };
+        let bonus = match thread_rng().gen_range(0..choices) {
+            0 => RadarBonus::Taros,
+            1 => RadarBonus::FusionMatter,
+            _ => RadarBonus::Crate,
+        };
+        let reward = self.roll_mob_reward(drop, Some(bonus));
+        Ok((reward, bonus == RadarBonus::Crate))
+    }
+
+    pub fn get_mob_reward(&self, mob_type: i32) -> FFResult<Reward> {
+        Ok(self.roll_mob_reward(self.mob_drop(mob_type)?, None))
+    }
+
+    fn roll_mob_reward(&self, mob_drop: &MobDrop, radar: Option<RadarBonus>) -> Reward {
+        let mut rng = thread_rng();
+        let mut reward = Reward::new(RewardCategory::Combat);
 
         let apply_misc_drop = |rng: &mut ThreadRng, reward: &mut Reward| {
             let misc_drop_type = self
@@ -991,12 +1071,17 @@ impl TableData {
                     Severity::Warning,
                     format!("No such misc drop chance {}", mob_drop.MiscDropChanceID),
                 ))?;
-            if rng.gen_range(0..misc_drop_chance.TaroDropChanceTotal)
+            if radar == Some(RadarBonus::Taros) {
+                reward.taros = misc_drop_type.TaroAmount.saturating_mul(10);
+            } else if rng.gen_range(0..misc_drop_chance.TaroDropChanceTotal)
                 < misc_drop_chance.TaroDropChance
             {
                 reward.taros = misc_drop_type.TaroAmount;
             }
-            if rng.gen_range(0..misc_drop_chance.FMDropChanceTotal) < misc_drop_chance.FMDropChance
+            if radar == Some(RadarBonus::FusionMatter) {
+                reward.fusion_matter = misc_drop_type.FMAmount.saturating_mul(5);
+            } else if rng.gen_range(0..misc_drop_chance.FMDropChanceTotal)
+                < misc_drop_chance.FMDropChance
             {
                 reward.fusion_matter = misc_drop_type.FMAmount;
             }
@@ -1031,9 +1116,23 @@ impl TableData {
                     Severity::Warning,
                     format!("No such crate drop chance {}", mob_drop.CrateDropChanceID),
                 ))?;
-            if rng.gen_range(0..crate_drop_chance.DropChanceTotal) < crate_drop_chance.DropChance {
-                let crate_id = crate_drop_type.CrateIDs
-                    [util::weighted_rand(&crate_drop_chance.CrateTypeDropWeights)];
+            let guaranteed = radar == Some(RadarBonus::Crate);
+            // A second, ordinary chest roll would raise the marked mob's
+            // total chest chance from one third to roughly 56%.
+            if guaranteed
+                || (radar.is_none()
+                    && rng.gen_range(0..crate_drop_chance.DropChanceTotal) < crate_drop_chance.DropChance)
+            {
+                let adjusted = if guaranteed {
+                    crate_drop_chance.radar_weights()
+                } else {
+                    None
+                };
+                let weights = adjusted.as_ref().map_or(
+                    crate_drop_chance.CrateTypeDropWeights.as_slice(),
+                    |w| w.as_slice(),
+                );
+                let crate_id = crate_drop_type.CrateIDs[util::weighted_rand(weights)];
                 let crate_item = Item::new(ItemType::Chest, crate_id as i16);
                 reward.items.push(crate_item);
             }
@@ -1046,7 +1145,7 @@ impl TableData {
             reward.items.push(util::get_random_gumball());
         }
 
-        Ok(reward)
+        reward
     }
 
     pub fn get_npc_path(&self, npc_type: i32) -> Option<Path> {
@@ -1187,6 +1286,10 @@ pub fn tdata_init() -> FFResult<&'static TableData> {
     }
 
     Ok(tdata_get())
+}
+
+pub(crate) fn infected_zone_at(square: (i32, i32)) -> Option<u32> {
+    TABLE_DATA.get()?.xdt_data.instance_data.infected_by_square.get(&square).copied()
 }
 
 pub fn tdata_get() -> &'static TableData {
@@ -1706,9 +1809,14 @@ fn load_instance_data(root: &Map<String, Value>) -> Result<InstanceData, String>
     }
 
     let table = get_object(root, INSTANCE_TABLE_KEY)?;
+    let map_data = load_map_data(table)?;
+    let infected_by_square = map_data.iter()
+        .filter_map(|(&map, data)| data.ep_id.map(|_| (data.map_square, map)))
+        .collect();
     Ok(InstanceData {
         warp_data: load_warp_data(table)?,
-        map_data: load_map_data(table)?,
+        map_data,
+        infected_by_square,
     })
 }
 
@@ -2980,6 +3088,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn radar_guarantees_one_bonus_on_top_of_normal_mob_rewards() {
+        let tables = tdata_init().unwrap();
+        let drop = tables.radar_drop(1).unwrap();
+        let base = tables.get_mob_reward(1).unwrap();
+        assert_eq!((base.taros, base.fusion_matter), (80, 20));
+        let taros = tables.roll_mob_reward(drop, Some(RadarBonus::Taros));
+        let fm = tables.roll_mob_reward(drop, Some(RadarBonus::FusionMatter));
+        let chest = tables.roll_mob_reward(drop, Some(RadarBonus::Crate));
+        assert_eq!((taros.taros, taros.fusion_matter), (800, 20));
+        assert_eq!((fm.taros, fm.fusion_matter), (80, 100));
+        assert!(taros.items.is_empty() && fm.items.is_empty());
+        assert_eq!((chest.taros, chest.fusion_matter), (80, 20));
+        assert_eq!(chest.items.len(), 1);
+        assert_eq!(chest.items[0].ty, ItemType::Chest);
+        assert!((11..=15).contains(&chest.items[0].id));
+
+        let (reward, guaranteed) = tables.get_radar_reward(1, true).unwrap();
+        assert_eq!(guaranteed, (reward.taros, reward.fusion_matter) == (80, 20));
+        if guaranteed {
+            assert_eq!(reward.items.len(), 1);
+        }
+        for _ in 0..32 {
+            let (reward, guaranteed) = tables.get_radar_reward(1, false).unwrap();
+            assert!(!guaranteed);
+            assert!(reward.items.is_empty());
+            assert!(matches!((reward.taros, reward.fusion_matter), (800, 20) | (80, 100)));
+        }
+    }
+
+    #[test]
+    fn radar_changes_only_the_two_top_tiers_and_the_standard_weight() {
+        let tables = tdata_init().unwrap();
+        let chance = &tables.drop_data.crate_drop_chances[&0];
+        assert_eq!(chance.radar_weights(), Some([1000, 4200, 2500, 1500, 800]));
+        assert_eq!(chance.CrateTypeDropWeights, [10, 50, 25, 10, 5]);
+        let scaled = CrateDropChance {
+            DropChance: 0,
+            DropChanceTotal: 1,
+            CrateTypeDropWeights: vec![2, 10, 5, 2, 1],
+        };
+        assert_eq!(scaled.radar_weights(), Some([200, 840, 500, 300, 160]));
+
+        let boss = tables.radar_drop(3285).unwrap();
+        let reward = tables.roll_mob_reward(boss, Some(RadarBonus::Crate));
+        assert_eq!(reward.items, [Item::new(ItemType::Chest, 1183)]);
+        assert!(!tables.can_roll_radar(3172));
+        assert!(tables.get_radar_reward(3172, true).is_err());
+        assert!(!tables.can_roll_radar(-1));
+    }
+
+    #[test]
     fn configured_crates_and_race_rewards_have_eligible_items() {
         let tables = tdata_init().unwrap();
         let drops = &tables.drop_data;
@@ -3367,6 +3526,19 @@ mod tests {
                     assert!(expected.contains_key(&(item.ty as i32, i32::from(item.id))));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn unstable_nano_excludes_the_old_tutorial_district_from_the_overworld() {
+        let tables = tdata_init().unwrap();
+        let landings = &tables.unstable_landings[&ID_OVERWORLD];
+        assert!(!landings.is_empty());
+        for point in landings {
+            assert!(
+                point.x >= 153_600 || point.y >= 153_600,
+                "Unreachable tutorial landing: {point:?}"
+            );
         }
     }
 

@@ -154,11 +154,11 @@ impl SqliteDatabase {
         conn.interact(|conn| Self::exec(conn, "create_redeemed_codes", &[]))
             .await??;
         conn.interact(|conn|Self::exec(conn,"create_native_mission_state",&[])).await??;
-        conn.interact(Self::migrate_mentor_count).await??;
+        conn.interact(Self::migrate_player_columns).await??;
         Ok(Self { pool, path })
     }
 
-    fn migrate_mentor_count(conn: &mut Connection) -> FFResult<()> {
+    fn migrate_player_columns(conn: &mut Connection) -> FFResult<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let has_count: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info('Players') WHERE lower(name) = 'mentorcount')",
@@ -167,6 +167,14 @@ impl SqliteDatabase {
         )?;
         if !has_count {
             Self::exec_in(&tx, "migrate_mentor_count", &[])?;
+        }
+        let has_player_only: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('Players') WHERE lower(name) = 'playeronly')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_player_only {
+            Self::exec_in(&tx, "migrate_player_only", &[])?;
         }
         tx.commit()?;
         Ok(())
@@ -401,10 +409,10 @@ impl SqliteDatabase {
             &[
                 &pc_uid,
                 &(style.body as Int),
-                &(style.eye_color as Int),
+                &style.eye_color,
                 &(style.face_style as Int),
                 &(style.gender as Int),
-                &(style.hair_color as Int),
+                &style.hair_color,
                 &(style.hair_style as Int),
                 &(style.height as Int),
                 &(style.skin_color as Int),
@@ -514,9 +522,9 @@ impl SqliteDatabase {
                 gender: row.get::<Int>("Gender") as i8,
                 face_style: row.get::<Int>("FaceStyle") as i8,
                 hair_style: row.get::<Int>("HairStyle") as i8,
-                hair_color: row.get::<Int>("HairColor") as i8,
+                hair_color: row.get::<Int>("HairColor"),
                 skin_color: row.get::<Int>("SkinColor") as i8,
-                eye_color: row.get::<Int>("EyeColor") as i8,
+                eye_color: row.get::<Int>("EyeColor"),
                 height: row.get::<Int>("Height") as i8,
                 body: row.get::<Int>("Body") as i8,
             })
@@ -657,9 +665,10 @@ impl SqliteDatabase {
             log_if_failed(Self::load_blocks_sync(conn, &mut player));
         }
 
-        let perms: Int = row.get("AccountLevel");
-        player.perms = perms as i16;
-
+        player.set_character_permissions(
+            row.get::<Int>("AccountLevel") as i16,
+            row.get::<Int>("PlayerOnly") != 0,
+        );
         Ok(player)
     }
 
@@ -682,9 +691,9 @@ impl SqliteDatabase {
             gender: row.get::<Int>("Gender") as i8,
             face_style: row.get::<Int>("FaceStyle") as i8,
             hair_style: row.get::<Int>("HairStyle") as i8,
-            hair_color: row.get::<Int>("HairColor") as i8,
+            hair_color: row.get::<Int>("HairColor"),
             skin_color: row.get::<Int>("SkinColor") as i8,
-            eye_color: row.get::<Int>("EyeColor") as i8,
+            eye_color: row.get::<Int>("EyeColor"),
             height: row.get::<Int>("Height") as i8,
             body: row.get::<Int>("Body") as i8,
         };
@@ -807,6 +816,7 @@ impl DbImpl for SqliteDatabase {
                         &skyway_bytes.as_slice(),
                         &tip_bytes.as_slice(),
                         &quest_bytes.as_slice(),
+                        &Int::from(player.player_only),
                         &pc_uid,
                     ],
                 )
@@ -829,10 +839,10 @@ impl DbImpl for SqliteDatabase {
                     &[
                         &player.get_uid(),
                         &(style.body as Int),
-                        &(style.eye_color as Int),
+                        &style.eye_color,
                         &(style.face_style as Int),
                         &(style.gender as Int),
-                        &(style.hair_color as Int),
+                        &style.hair_color,
                         &(style.hair_style as Int),
                         &(style.height as Int),
                         &(style.skin_color as Int),
@@ -1288,13 +1298,32 @@ mod test {
     }
 
     #[test]
+    fn player_only_migration_preserves_existing_slots_and_is_repeatable() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE Players (PlayerID INTEGER PRIMARY KEY, MentorCount INTEGER);
+             INSERT INTO Players VALUES (123, 0);",
+        )
+        .unwrap();
+        SqliteDatabase::migrate_player_columns(&mut conn).unwrap();
+        let restriction = |db: &Connection| -> i32 {
+            db.query_row("SELECT PlayerOnly FROM Players WHERE PlayerID = 123", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(restriction(&conn), 0);
+        conn.execute("UPDATE Players SET PlayerOnly = 1", []).unwrap();
+        SqliteDatabase::migrate_player_columns(&mut conn).unwrap();
+        assert_eq!(restriction(&conn), 1);
+    }
+
+    #[test]
     fn test_all_sql_files_prepare() {
         let conn = init_db();
-        // The mentor migration requires a legacy schema, exercised by mentor_persistence_tests.
+        // ADD COLUMN migrations run against legacy schemas in their own tests.
         let skip = |name: &str| {
             matches!(
                 name,
-                "create_tables.sql" | "reset_db.sql" | "migrate_mentor_count.sql"
+                "create_tables.sql" | "reset_db.sql" | "migrate_mentor_count.sql" | "migrate_player_only.sql"
             )
         };
 

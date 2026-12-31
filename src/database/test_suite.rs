@@ -327,6 +327,20 @@ pub async fn test_player_appearance<D: DbImpl>(db: &Database<D>) {
     assert_eq!(s.gender, 1);
     assert_eq!(s.face_style, 2);
     assert_eq!(s.body, 8);
+    assert_eq!((s.hair_color, s.eye_color), (4, 6));
+
+    p.style = Some(PlayerStyle {
+        body: 2,
+        height: 3,
+        hair_color: 0x1123456,
+        eye_color: 0x1abcdef,
+        ..s
+    });
+    db.update_player_appearance(&p).await.unwrap();
+    let roster = db.load_players(acc.id).await.unwrap();
+    let style = roster[0].style.unwrap();
+    assert_eq!((style.hair_color, style.eye_color), (0x1123456, 0x1abcdef));
+    assert_eq!(roster[0].get_style().iClass as u32, 0xcdef3456);
 }
 
 pub async fn test_player_selected<D: DbImpl>(db: &Database<D>) {

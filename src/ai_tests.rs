@@ -960,6 +960,34 @@ fn pack_followers_resync_hp_when_the_leader_gets_home() {
 }
 
 #[test]
+fn mob_acquires_a_stopped_rider_and_keeps_chasing_after_they_move() {
+    use std::time::Instant;
+
+    let id = 2_000_000_963;
+    let (mut state, _rx) = fixture(id, ROAMING_MOB, 250);
+    // Waiting for other tests to release Lua must not consume the 500 ms movement window.
+    let mut scripting = scripting_get().lock();
+    let player = state.get_player_mut(PC_ID).unwrap();
+    player.vehicle_speed = Some(1000);
+    player.vehicle_moved_at = Some(Instant::now());
+    scripting.tick_npc(id, &mut state);
+    assert_eq!(state.get_npc(id).unwrap().target_id, None);
+
+    state.get_player_mut(PC_ID).unwrap().vehicle_moved_at = None;
+    for _ in 0..3 {
+        scripting.tick_npc(id, &mut state);
+        if state.get_npc(id).unwrap().target_id.is_some() {
+            break;
+        }
+    }
+    let target = Some(EntityID::Player(PC_ID));
+    assert_eq!(state.get_npc(id).unwrap().target_id, target);
+    state.get_player_mut(PC_ID).unwrap().vehicle_moved_at = Some(Instant::now());
+    scripting.tick_npc(id, &mut state);
+    assert_eq!(state.get_npc(id).unwrap().target_id, target);
+}
+
+#[test]
 fn mob_invisibility_breaks_aggro_and_prevents_attacks_until_disabled() {
     let id = 2_000_000_961;
     let (mut state, mut rx) = fixture(id, ROAMING_MOB, 50);

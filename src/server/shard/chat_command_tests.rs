@@ -186,6 +186,17 @@ fn level_broadcasts(packets: &[Packet]) -> Vec<(i32, i16)> {
 }
 
 #[test]
+fn restricted_character_cannot_be_used_to_change_a_stronger_account() {
+    let mut f = fixture(30, 5);
+    f.state.get_player_mut(2).unwrap().set_character_permissions(1, true);
+    for command in ["/perms 2 50", "/perms 2 50 save"] {
+        f.chat(command);
+        assert!(system_messages(&drain(&mut f.rx))[0].contains("restricted to player access"));
+        assert_eq!(f.state.get_player(2).unwrap().perms, 99);
+    }
+}
+
+#[test]
 fn ordinary_commands_report_privately_and_refresh_nearby_players() {
     let mut f = fixture(99, 5);
     f.clients[&1].meta.write().ping_ms = Some(42.into());

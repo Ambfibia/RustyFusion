@@ -723,15 +723,7 @@ pub fn get_buddy_style(
             iNameCheck: entry.name_check as i8,
             szFirstName: util::encode_utf16(&entry.first_name)?,
             szLastName: util::encode_utf16(&entry.last_name)?,
-            iGender: entry.style.gender,
-            iFaceStyle: entry.style.face_style,
-            iHairStyle: entry.style.hair_style,
-            iHairColor: entry.style.hair_color,
-            iSkinColor: entry.style.skin_color,
-            iEyeColor: entry.style.eye_color,
-            iHeight: entry.style.height,
-            iBody: entry.style.body,
-            iClass: unused!(),
+            ..entry.style.to_wire()
         };
 
         // equipment is only known for buddies who are online on this shard;

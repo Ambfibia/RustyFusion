@@ -222,6 +222,10 @@ impl LoginServerState {
         Ok(session.account.username.clone())
     }
 
+    pub fn get_account_level(&self, acc_id: i64) -> FFResult<i16> {
+        Ok(self.get_session(acc_id)?.account.account_level)
+    }
+
     pub fn get_players_mut(&mut self, acc_id: i64) -> FFResult<&mut HashMap<i64, Player>> {
         let acc = self.get_session_mut(acc_id)?;
         Ok(&mut acc.players)

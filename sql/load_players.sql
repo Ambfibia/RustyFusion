@@ -7,7 +7,7 @@ SELECT
     p.XCoordinate, p.YCoordinate, p.ZCoordinate, p.Angle,
     p.Nano1, p.Nano2, p.Nano3,
     s.Body, s.EyeColor, s.FaceStyle, s.Gender, s.HairColor, s.HairStyle, s.Height, s.SkinColor,
-    a.AccountLevel
+    a.AccountLevel, p.PlayerOnly
 FROM Players as p
 INNER JOIN Appearances as s ON p.PlayerID = s.PlayerID
 INNER JOIN Accounts as a ON p.AccountID = a.AccountID

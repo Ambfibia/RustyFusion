@@ -1,6 +1,6 @@
 use std::{
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use tokio::sync::Mutex;
@@ -218,6 +218,12 @@ pub async fn pc_enter(
     // ...and the contents afterwards, while the client is loading
     let player = state.get_player(pc_id)?;
     send_nano_book(clients.get_sender(), player, false);
+    client.send_packet(
+        P_FE2CL_WORLD_TIME,
+        &sP_FE2CL_WORLD_TIME {
+            elapsed_ms: state.entity_map.world_time_ms(Instant::now()),
+        },
+    );
 
     Ok(())
 }
@@ -560,6 +566,14 @@ pub fn pc_vehicle_on(clients: &ClientMap, state: &mut ShardServerState) -> FFRes
         let pc_id = client.get_player_id()?;
         let player = state.get_player_mut(pc_id)?;
 
+        let now = Instant::now();
+        if player.vehicle_ready_at.is_some_and(|ready| ready > now) {
+            return Err(FFError::build(
+                Severity::Warning,
+                format!("Player {pc_id} tried to mount during the vehicle cooldown"),
+            ));
+        }
+
         if player.instance_id.map_num != ID_OVERWORLD {
             return Err(FFError::build(
                 Severity::Warning,
@@ -587,6 +601,8 @@ pub fn pc_vehicle_on(clients: &ClientMap, state: &mut ShardServerState) -> FFRes
 
         if let Some(vehicle_speed) = vehicle.get_stats()?.speed {
             player.vehicle_speed = Some(vehicle_speed);
+            player.vehicle_ready_at = Some(now + Duration::from_secs(5));
+            player.vehicle_moved_at = None;
         } else {
             panic_log(&format!("Vehicle has no speed: {:?}", vehicle));
         }
@@ -1233,7 +1249,16 @@ fn relay_player_movement<T: FFPacket>(
         return Ok(());
     }
     let packet = Packet::new(packet_id, movement)?;
+    let previous = player.get_position();
     player.set_position(pos);
+    // Coasting needs no keys, and a rider pressing forward against a wall
+    // can report speed without actually travelling.
+    if player.vehicle_speed.is_some()
+        && matches!(packet_id, P_FE2CL_PC_MOVE | P_FE2CL_PC_JUMP)
+        && (pos.x != previous.x || pos.y != previous.y)
+    {
+        player.vehicle_moved_at = Some(Instant::now());
+    }
     if let Some(angle) = angle {
         player.set_rotation(angle);
     }

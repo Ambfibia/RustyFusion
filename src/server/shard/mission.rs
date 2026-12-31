@@ -1,9 +1,9 @@
 use crate::{
-    defines::{RANGE_INTERACT, RANGE_TRIGGER},
+    defines::{CN_ACCOUNT_LEVEL__DEVELOPER, RANGE_INTERACT, RANGE_TRIGGER},
     entity::{Combatant, Entity, EntityID, Player},
     enums::{ItemLocation, ItemType, MissionType, TaskType},
     error::*,
-    mission::Task,
+    mission::{Task, TaskDefinition},
     net::{
         packet::{PacketID::*, *},
         ClientMap, FFClient,
@@ -78,6 +78,63 @@ fn apply_quest_items(
     Ok(())
 }
 
+fn check_mission_offer(player: &Player, task_def: &TaskDefinition) -> FFResult<()> {
+    if let Some(min_level) = task_def.prereq_level {
+        let player_level = player.get_level();
+        if player_level < min_level {
+            return Err(FFError::build(
+                Severity::Warning,
+                format!(
+                    "Tried to start task {} with level {} < {}",
+                    task_def.task_id, player_level, min_level
+                ),
+            ));
+        }
+    }
+
+    if let Some(guide) = task_def.prereq_guide {
+        if player.get_guide() != guide {
+            return Err(FFError::build(
+                Severity::Warning,
+                format!(
+                    "Tried to start task {} with guide {:?} != {:?}",
+                    task_def.task_id,
+                    player.get_guide(),
+                    guide
+                ),
+            ));
+        }
+    }
+
+    for nano_id in &task_def.prereq_nano_ids {
+        if player.get_nano(*nano_id).is_none() {
+            return Err(FFError::build(
+                Severity::Warning,
+                format!(
+                    "Tried to start task {} without nano {}",
+                    task_def.task_id, nano_id
+                ),
+            ));
+        }
+    }
+
+    for prereq_mission_id in &task_def.prereq_completed_mission_ids {
+        if !player
+            .mission_journal
+            .is_mission_completed(*prereq_mission_id)?
+        {
+            return Err(FFError::build(
+                Severity::Warning,
+                format!(
+                    "Tried to start task {} without completing prereq mission {}",
+                    task_def.task_id, prereq_mission_id
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn task_start(pkt: Packet, client: &FFClient, state: &mut ShardServerState) -> FFResult<()> {
     let pkt: &sP_CL2FE_REQ_PC_TASK_START = pkt.get()?;
     start_requested_task(pkt,client,state,false)
@@ -103,131 +160,89 @@ fn start_requested_task_with_reply(pkt:&sP_CL2FE_REQ_PC_TASK_START,client:&FFCli
             return Ok(());
         }
 
+        // The editor only submits the first task. Further TASK_START packets are
+        // ordinary client requests, so inherit the exemption only on the exact
+        // success or retry edge of this player's authorized run.
+        let editor_run = administrative
+            || (player.perms <= CN_ACCOUNT_LEVEL__DEVELOPER as i16
+                && player.native_stage.editor_missions.contains(&task_def.mission_id)
+                && player.mission_journal.get_task_iter().any(|previous| {
+                    previous.get_task_def().mission_id == task_def.mission_id
+                        && previous.outgoing_task_id() == Some(task_def.task_id)
+                }));
+
         if !administrative {
-        // check giver NPC type + proximity
-        if let Some(giver_npc_type) = task_def.prereq_npc_type {
-            let req_npc_id = pkt.iNPC_ID;
-            let req_npc = state.get_npc(req_npc_id)?;
-            if !req_npc.interactable||!req_npc.visible_to(player) {return Err(FFError::build(Severity::Warning,"NPC interaction is disabled or hidden".into()));}
-            if req_npc.ty != giver_npc_type && !(task_def.task_type==TaskType::SelfCompleting&&!reply&&task_def.stage.completion(req_npc.ty).is_some()) {
+            // check giver NPC type + proximity
+            if let Some(giver_npc_type) = task_def.prereq_npc_type {
+                let req_npc_id = pkt.iNPC_ID;
+                let req_npc = state.get_npc(req_npc_id)?;
+                if !req_npc.interactable || !req_npc.visible_to(player) {
+                    return Err(FFError::build(
+                        Severity::Warning,
+                        "NPC interaction is disabled or hidden".into(),
+                    ));
+                }
+                if req_npc.ty != giver_npc_type
+                    && !(task_def.task_type == TaskType::SelfCompleting
+                        && !reply
+                        && task_def.stage.completion(req_npc.ty).is_some())
+                {
+                    return Err(FFError::build(
+                        Severity::Warning,
+                        format!(
+                            "Tried to start task {} from NPC type {}, should be {}",
+                            pkt.iTaskNum, req_npc.ty, giver_npc_type
+                        ),
+                    ));
+                }
+                state.entity_map.validate_proximity(
+                    &[EntityID::Player(pc_id), EntityID::NPC(req_npc_id)],
+                    RANGE_INTERACT,
+                )?;
+            }
+
+            if !editor_run {
+                check_mission_offer(player, task_def)?;
+            }
+            if player.mission_journal.is_mission_completed(task_def.mission_id)? {
                 return Err(FFError::build(
                     Severity::Warning,
                     format!(
-                        "Tried to start task {} from NPC type {}, should be {}",
-                        pkt.iTaskNum, req_npc.ty, giver_npc_type
+                        "Tried to start task for already completed mission {}",
+                        task_def.mission_id
                     ),
                 ));
             }
-            state.entity_map.validate_proximity(
-                &[EntityID::Player(pc_id), EntityID::NPC(req_npc_id)],
-                RANGE_INTERACT,
-            )?;
-        }
 
-        // check min level
-        if let Some(min_level) = task_def.prereq_level {
-            let player_level = player.get_level();
-            if player_level < min_level {
-                return Err(FFError::build(
-                    Severity::Warning,
-                    format!(
-                        "Tried to start task {} with level {} < {}",
-                        pkt.iTaskNum, player_level, min_level
-                    ),
-                ));
+            if let Some(map_num) = task_def.prereq_map_num {
+                if player.get_mapnum() != map_num {
+                    return Err(FFError::build(
+                        Severity::Warning,
+                        format!(
+                            "Tried to start task {} in mapnum {} != {}",
+                            pkt.iTaskNum,
+                            player.get_mapnum(),
+                            map_num
+                        ),
+                    ));
+                }
             }
-        }
 
-        // check guide
-        if let Some(guide) = task_def.prereq_guide {
-            if player.get_guide() != guide {
-                return Err(FFError::build(
-                    Severity::Warning,
-                    format!(
-                        "Tried to start task {} with guide {:?} != {:?}",
-                        pkt.iTaskNum,
-                        player.get_guide(),
-                        guide
-                    ),
-                ));
-            }
-        }
-
-        // check nanos
-        for nano_id in &task_def.prereq_nano_ids {
-            if player.get_nano(*nano_id).is_none() {
-                return Err(FFError::build(
-                    Severity::Warning,
-                    format!(
-                        "Tried to start task {} without nano {}",
-                        pkt.iTaskNum, nano_id
-                    ),
-                ));
-            }
-        }
-
-        // check if already completed
-        if player
-            .mission_journal
-            .is_mission_completed(task_def.mission_id)
-            .unwrap()
-        {
-            return Err(FFError::build(
-                Severity::Warning,
-                format!(
-                    "Tried to start task for already completed mission {}",
-                    task_def.mission_id
-                ),
-            ));
-        }
-
-        // check prereq missions
-        for prereq_mission_id in &task_def.prereq_completed_mission_ids {
             if !player
                 .mission_journal
-                .is_mission_completed(*prereq_mission_id)?
+                .check_completed_previous_task(task_def)
+                && !player.mission_journal.check_failed_previous_task(task_def)
             {
                 return Err(FFError::build(
                     Severity::Warning,
                     format!(
-                        "Tried to start task {} without completing prereq mission {}",
-                        pkt.iTaskNum, prereq_mission_id
+                        "Tried to start task {} without completing previous task",
+                        pkt.iTaskNum
                     ),
                 ));
             }
         }
 
-        // check map number
-        if let Some(map_num) = task_def.prereq_map_num {
-            if player.get_mapnum() != map_num {
-                return Err(FFError::build(
-                    Severity::Warning,
-                    format!(
-                        "Tried to start task {} in mapnum {} != {}",
-                        pkt.iTaskNum,
-                        player.get_mapnum(),
-                        map_num
-                    ),
-                ));
-            }
-        }
-
-        // check previous task for completion or failure
-        if !player
-            .mission_journal
-            .check_completed_previous_task(task_def)
-            && !player.mission_journal.check_failed_previous_task(task_def)
-        {
-            return Err(FFError::build(
-                Severity::Warning,
-                format!(
-                    "Tried to start task {} without completing previous task",
-                    pkt.iTaskNum
-                ),
-            ));
-        }
-
-        }
         // check escort npc
         if let Some(escort_npc_type) = task_def.obj_escort_npc_type {
             let escort_npc_id = pkt.iEscortNPC_ID;
@@ -310,7 +325,11 @@ fn start_requested_task_with_reply(pkt:&sP_CL2FE_REQ_PC_TASK_START,client:&FFCli
 
         let player = state.get_player_mut(pc_id).unwrap();
         let level=player.get_level();
-        let started=if administrative {player.mission_journal.start_editor_task(task,level)?} else {player.mission_journal.start_task(task,level)?};
+        let started = if editor_run {
+            player.mission_journal.start_editor_task(task, level)?
+        } else {
+            player.mission_journal.start_task(task, level)?
+        };
         if !player.mission_journal.get_current_tasks().iter().any(|t|t.get_task_id()==pkt.iTaskNum) {
             return Err(FFError::build(Severity::Warning,"Mission journal rejected the task".into()));
         }
@@ -331,6 +350,12 @@ fn start_requested_task_with_reply(pkt:&sP_CL2FE_REQ_PC_TASK_START,client:&FFCli
         let player = state.get_player_mut(pc_id).unwrap();
 
         apply_quest_items(player, client, task_def.task_id, quest_items)?;
+
+        if administrative {
+            player.native_stage.editor_missions.insert(task_def.mission_id);
+        } else if started {
+            player.native_stage.editor_missions.remove(&task_def.mission_id);
+        }
 
         let resp = sP_FE2CL_REP_PC_TASK_START_SUCC {
             iTaskNum: pkt.iTaskNum,
@@ -373,6 +398,7 @@ pub fn task_stop(pkt: Packet, client: &FFClient, state: &mut ShardServerState) -
     }
 
     player.mission_journal.remove_task(pkt.iTaskNum)?;
+    player.native_stage.editor_missions.remove(&task_def.mission_id);
 
     for item_id in &task_def.delete_qitems {
         if player.get_quest_item_count(*item_id) == 0 {
@@ -716,6 +742,7 @@ pub fn task_end(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) 
                 .mission_journal
                 .remove_task(task_def.task_id)
                 .unwrap();
+            player.native_stage.editor_missions.remove(&task_def.mission_id);
             player
                 .mission_journal
                 .set_mission_completed(task_def.mission_id)

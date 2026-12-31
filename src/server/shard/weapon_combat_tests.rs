@@ -201,7 +201,7 @@ fn grenade_breaks_armor_per_target_even_after_weapon_swap_and_refreshes_until_re
                 assert_eq!(s.attack_delay, Duration::from_millis(1500), "weapon {id}");
             }
             if matches!(mode,WeaponTargetMode::Rocket|WeaponTargetMode::Grenade){let duration=s.projectile_time.unwrap();assert!(duration>=Duration::from_secs(1)&&duration<=Duration::from_millis(2500),"native duration is tenths of seconds, weapon {id}");if mode==WeaponTargetMode::Grenade{assert_eq!(duration,Duration::from_millis(2500));}assert!(s.effect_area>0);}}
-    }assert_eq!(counts,[202,178,226,73,74,53]);
+    }assert_eq!(counts,[215,178,239,79,74,54]);
 }
 #[test] fn every_accepted_hitscan_weapon_uses_server_damage_cost_and_cooldown(){
     tdata_init().unwrap();
