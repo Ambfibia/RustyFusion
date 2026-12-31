@@ -132,10 +132,10 @@ fn mounting_recalls_the_active_nano_only_after_vehicle_validation() {
             Some(Item::new(ItemType::Vehicle, ID_KND_HOVERBOARD)),
         )
         .unwrap();
-    let started = Instant::now();
     pc_vehicle_on(&sender, &mut state).unwrap();
     let player = state.get_player(1).unwrap();
     assert!(player.vehicle_speed.is_some());
+    assert_eq!(player.vehicle_ready_at, None);
     assert_eq!(player.get_active_nano_slot(), None);
     assert_eq!(player.get_equipped_nano_id(0), Some(42));
     assert!(!player.has_buff(buff, Some(BuffType::Nano)));
@@ -155,10 +155,13 @@ fn mounting_recalls_the_active_nano_only_after_vehicle_validation() {
 
     // Dismounting is immediate. A rejected remount must neither reset the
     // deadline nor recall a new companion or publish a state change.
-    let ready = player.vehicle_ready_at.unwrap();
+    let started = Instant::now();
+    pc_vehicle_off(&sender, &mut state).unwrap();
+    let ready = state.get_player(1).unwrap().vehicle_ready_at.unwrap();
     assert!(ready >= started + Duration::from_secs(5));
     assert!(ready <= Instant::now() + Duration::from_secs(5));
     pc_vehicle_off(&sender, &mut state).unwrap();
+    assert_eq!(state.get_player(1).unwrap().vehicle_ready_at, Some(ready));
     assert!(state.get_player_mut(1).unwrap().activate_nano(0).unwrap());
     packets(&mut rx);
     packets(&mut peer_rx);
@@ -172,6 +175,7 @@ fn mounting_recalls_the_active_nano_only_after_vehicle_validation() {
     player.vehicle_ready_at = Some(Instant::now());
     pc_vehicle_on(&sender, &mut state).unwrap();
     assert!(state.get_player(1).unwrap().vehicle_speed.is_some());
+    assert_eq!(state.get_player(1).unwrap().vehicle_ready_at, None);
 }
 
 #[test]

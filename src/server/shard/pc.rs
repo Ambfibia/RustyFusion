@@ -601,7 +601,7 @@ pub fn pc_vehicle_on(clients: &ClientMap, state: &mut ShardServerState) -> FFRes
 
         if let Some(vehicle_speed) = vehicle.get_stats()?.speed {
             player.vehicle_speed = Some(vehicle_speed);
-            player.vehicle_ready_at = Some(now + Duration::from_secs(5));
+            player.vehicle_ready_at = None;
             player.vehicle_moved_at = None;
         } else {
             panic_log(&format!("Vehicle has no speed: {:?}", vehicle));
@@ -635,7 +635,7 @@ pub fn pc_vehicle_off(clients: &ClientMap, state: &mut ShardServerState) -> FFRe
         let pc_id = client.get_player_id()?;
         let player = state.get_player_mut(pc_id)?;
 
-        player.vehicle_speed = None;
+        player.dismount_vehicle();
         helpers::broadcast_state(pc_id, player.get_state_bit_flag(), state);
 
         let resp = sP_FE2CL_PC_VEHICLE_OFF_SUCC::default();

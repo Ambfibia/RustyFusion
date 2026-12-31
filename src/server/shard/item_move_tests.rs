@@ -916,6 +916,172 @@ fn bankers_open_their_own_vault_and_honor_stored_membership_cards() {
     }
 }
 
+#[tokio::test]
+async fn nano_summoner_purchase_and_use_apply_one_atomic_preset_away_from_a_station() {
+    use super::handle_packet;
+    use crate::{
+        entity::{Combatant, NPC},
+        enums::BuffType,
+        tabledata::tdata_get,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let (mut state, clients, mut owner, mut observer) = fixture();
+    let player = state.get_player_mut(1).unwrap();
+    player.set_taros(12000);
+    for (id, skill) in [(42, 4), (1, 1)] {
+        player.unlock_nano(id).unwrap();
+        player.tune_nano(id, Some(skill)).unwrap();
+    }
+    player.change_nano(0, Some(42)).unwrap();
+    player.activate_nano(0).unwrap();
+    let buff = tdata_get().get_skill(4).unwrap().get_buff_id().unwrap();
+    let pos = player.get_position();
+    let instance = player.instance_id;
+    let npc_id = state.entity_map.gen_next_npc_id();
+    let npc = NPC::new(npc_id, 1982, pos, 0, instance).unwrap();
+    state.entity_map.track(Box::new(npc), TickMode::Always);
+    let offer = tdata_get().get_vendor_data(1982).unwrap().as_arr().unwrap()[21];
+    assert_eq!(
+        (offer.item.iType, offer.item.iID, offer.fBuyCost),
+        (7, 183, 1000.0)
+    );
+    assert_eq!(
+        tdata_get()
+            .get_item_stats(183, ItemType::General)
+            .unwrap()
+            .max_stack_size,
+        10
+    );
+    let state = Arc::new(Mutex::new(state));
+    let send = |pkt| handle_packet(pkt, 1, &clients, state.clone());
+    let buy = |quantity| {
+        let mut item = offer.item;
+        item.iOpt = quantity;
+        Packet::new(
+            P_CL2FE_REQ_PC_VENDOR_ITEM_BUY,
+            &sP_CL2FE_REQ_PC_VENDOR_ITEM_BUY {
+                iNPC_ID: npc_id,
+                iVendorID: 1982,
+                iListID: 21,
+                Item: item,
+                iInvenSlotNum: 49,
+            },
+        )
+        .unwrap()
+    };
+    drain(&mut owner);
+    drain(&mut observer);
+    assert!(send(buy(11)).await.is_err());
+    assert_eq!(
+        drain(&mut owner)[0].id(),
+        P_FE2CL_REP_PC_VENDOR_ITEM_BUY_FAIL
+    );
+    send(buy(2)).await.unwrap();
+    assert_eq!(
+        drain(&mut owner)[0].id(),
+        P_FE2CL_REP_PC_VENDOR_ITEM_BUY_SUCC
+    );
+    assert_eq!(state.lock().await.get_player(1).unwrap().get_taros(), 10000);
+    // Independent wire vectors include ID, inventory slot, sItemBase, three IDs and active slot.
+    let words = |values: &[i32]| {
+        values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let preset = |ids: [i32; 3]| {
+        Packet::from_payload(
+            P_CL2FE_REQ_NANO_PRESET,
+            &words(&[49, ids[0], ids[1], ids[2]]),
+        )
+        .unwrap()
+    };
+    assert_eq!(P_CL2FE_REQ_NANO_PRESET as u32, 0x130000b1);
+    send(preset([42, 1, 0])).await.unwrap();
+    assert_eq!(
+        drain(&mut owner)[0].read_bytes(),
+        words(&[0x31000154, 49, 7 | (183 << 16), 1, 0, 42, 1, 0, 0,])
+    );
+    assert!(state
+        .lock()
+        .await
+        .get_player(1)
+        .unwrap()
+        .has_buff(buff, Some(BuffType::Nano)));
+    assert!(drain(&mut observer).is_empty());
+    assert!(send(preset([42, 1, 0])).await.is_err());
+    assert_eq!(drain(&mut owner)[0].read_bytes(), words(&[0x31000155, 1]));
+    send(preset([1, 42, 0])).await.unwrap();
+    assert_eq!(
+        drain(&mut owner)[0].read_bytes(),
+        words(&[0x31000154, 49, 0, 0, 0, 1, 42, 0, -1,])
+    );
+    assert_eq!(drain(&mut observer)[0].id(), P_FE2CL_NANO_ACTIVE);
+    let state = state.lock().await;
+    assert_eq!(get(&state, ItemLocation::Inven, 49), None);
+    let player = state.get_player(1).unwrap();
+    assert!(!player.has_buff(buff, Some(BuffType::Nano)));
+    assert_eq!(player.nano_data.as_slots(), [1, 42, 0]);
+    assert_eq!(player.get_active_nano_slot(), None);
+}
+
+#[test]
+fn nano_summoner_invalid_requests_leave_equipment_and_inventory_intact() {
+    use super::nano::nano_preset;
+    let (mut state, clients, mut owner, mut observer) = fixture();
+    let player = state.get_player_mut(1).unwrap();
+    player.unlock_nano(1).unwrap().tune(Some(1));
+    player.unlock_nano(2).unwrap();
+    let summoner = Some(Item::new(ItemType::General, ID_NANO_SUMMONER));
+    put(&mut state, ItemLocation::Inven, 3, summoner);
+    put(&mut state, ItemLocation::Inven, 4, Some(stack(3)));
+    let mut invalid_stack = summoner.unwrap();
+    invalid_stack.quantity = 11;
+    put(&mut state, ItemLocation::Inven, 6, Some(invalid_stack));
+    drain(&mut owner);
+    drain(&mut observer);
+    let request = |slot, nanos| {
+        Packet::new(
+            P_CL2FE_REQ_NANO_PRESET,
+            &NanoPresetRequest {
+                inventory_slot: slot,
+                nanos,
+            },
+        )
+        .unwrap()
+    };
+    for packet in [
+        request(3, [0, 1, 1]),
+        request(3, [1, 0, 2]),
+        request(3, [1, 3, 0]),
+        request(3, [65537, 0, 0]),
+        request(3, [1, -1, 0]),
+        request(4, [1, 0, 0]),
+        request(5, [1, 0, 0]),
+        request(6, [1, 0, 0]),
+        request(-1, [1, 0, 0]),
+        request(50, [1, 0, 0]),
+        Packet::from_payload(P_CL2FE_REQ_NANO_PRESET, &[0; 15]).unwrap(),
+        Packet::from_payload(P_CL2FE_REQ_NANO_PRESET, &[0; 17]).unwrap(),
+    ] {
+        assert!(nano_preset(packet, &clients[&1], &mut state).is_err());
+        assert_eq!(drain(&mut owner)[0].id(), P_FE2CL_REP_NANO_PRESET_FAIL);
+    }
+    let player = state.get_player_mut(1).unwrap();
+    player.trade_id = Some(uuid::Uuid::new_v4());
+    assert!(nano_preset(request(3, [1, 0, 0]), &clients[&1], &mut state).is_err());
+    let player = state.get_player_mut(1).unwrap();
+    player.trade_id = None;
+    player.set_hp(0);
+    assert!(nano_preset(request(3, [1, 0, 0]), &clients[&1], &mut state).is_err());
+    assert!(drain(&mut observer).is_empty());
+    assert_eq!(get(&state, ItemLocation::Inven, 3), summoner);
+    assert_eq!(get(&state, ItemLocation::Inven, 4), Some(stack(3)));
+    assert_eq!(state.get_player(1).unwrap().nano_data.as_slots(), [0; 3]);
+}
+
 #[test]
 fn bank_moves_and_expiry_are_preserved() {
     let (mut state, clients, _owner, _observer) = fixture();

@@ -327,7 +327,7 @@ impl ShardServerState {
             }
         }
         if equipped {
-            if player.vehicle_speed.take().is_some() {
+            if player.dismount_vehicle() {
                 if let Some(client) = client {
                     let pkt = sP_FE2CL_PC_VEHICLE_OFF_SUCC::default();
                     client.send_packet(P_FE2CL_PC_VEHICLE_OFF_SUCC, &pkt);

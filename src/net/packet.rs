@@ -393,6 +393,7 @@ pub enum PacketID {
     P_CL2FE_REQ_PC_ITEM_ENCHANT = 0x130000a4,          // 318767268
     // Retrobution (FFOne) extension
     P_CL2FE_WORLD_EDIT = 0x130000b0,
+    P_CL2FE_REQ_NANO_PRESET = 0x130000b1,
     P_CL2FE_REQ_PC_BARBER_OPEN = 0x130000a5,
     P_CL2FE_REQ_PC_BARBER_CONFIRM = 0x130000a6,
     P_CL2FE_REQ_AMBIENT_BARK = 0x130000a8,
@@ -718,6 +719,8 @@ pub enum PacketID {
     P_FE2CL_MISSION_EDIT = 0x31000151,
     P_FE2CL_WORLD_TIME = 0x31000152,
     P_FE2CL_RADAR_TARGET = 0x31000153,
+    P_FE2CL_REP_NANO_PRESET_SUCC = 0x31000154,
+    P_FE2CL_REP_NANO_PRESET_FAIL = 0x31000155,
     P_FE2CL_NPC_MAP_INVALIDATE = 0x31000141,
     P_FE2CL_MISSION_PAGE = 0x31000148,
     P_FE2CL_REP_PRESENT_NPC_TYPES = 0x31000137, // 822083895
@@ -1316,6 +1319,24 @@ pub struct sP_FE2CL_RADAR_TARGET {
     pub iZ: i32,
 }
 impl FFPacket for sP_FE2CL_RADAR_TARGET {}
+
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct NanoPresetRequest {
+    pub inventory_slot: i32,
+    pub nanos: [i32; 3],
+}
+impl FFPacket for NanoPresetRequest {}
+
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct NanoPresetReply {
+    pub inventory_slot: i32,
+    pub remaining: sItemBase,
+    pub nanos: [i32; 3],
+    pub active_slot: i32,
+}
+impl FFPacket for NanoPresetReply {}
 
 /// Streams the nano book to the client in chunks of 10. The client sizes its
 /// nano array from `bookSize`, which lets us exceed the 37 nanos the

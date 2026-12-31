@@ -61,6 +61,41 @@ fn at_nano_station(state: &ShardServerState, player: &Player) -> bool {
             .is_empty()
 }
 
+pub fn nano_preset(pkt: Packet, client: &FFClient, state: &mut ShardServerState) -> FFResult<()> {
+    (|| {
+        if pkt.read_bytes().len() != 4 + size_of::<NanoPresetRequest>() {
+            return Err(FFError::build(
+                Severity::Warning,
+                "Malformed Nano preset".into(),
+            ));
+        }
+        let request = pkt.get::<NanoPresetRequest>()?;
+        let pc_id = client.get_player_id()?;
+        let player = state.get_player_mut(pc_id)?;
+        let previous_slot = player.get_active_nano_slot();
+        let remaining = player.use_nano_summoner(request.inventory_slot as usize, request.nanos)?;
+        let active = player.get_active_nano_slot();
+        let reply = NanoPresetReply {
+            inventory_slot: request.inventory_slot,
+            remaining: remaining.into_proto(),
+            nanos: player.nano_data.as_slots().map(i32::from),
+            active_slot: active.map_or(i32::from(NANO_SLOT_NONE), |slot| slot as i32),
+        };
+        client.send_packet(P_FE2CL_REP_NANO_PRESET_SUCC, &reply);
+        if previous_slot != active {
+            let flags = player.get_condition_bit_flag();
+            broadcast_recall(pc_id, flags, state);
+        }
+        Ok(())
+    })()
+    .catch_fail(|| {
+        client.send_packet(
+            P_FE2CL_REP_NANO_PRESET_FAIL,
+            &sP_FE2CL_REP_PC_ITEM_USE_FAIL { iErrorCode: 1 },
+        );
+    })
+}
+
 pub fn nano_equip(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) -> FFResult<()> {
     let client = clients.get_sender();
     let pc_id = client.get_player_id()?;
@@ -195,6 +230,10 @@ pub(super) fn notify_recall(
             eCSTB___Add: 0,
         },
     );
+    broadcast_recall(pc_id, condition_bit_flag, state);
+}
+
+fn broadcast_recall(pc_id: i32, condition_bit_flag: i32, state: &mut ShardServerState) {
     let bcast = sP_FE2CL_NANO_ACTIVE {
         iPC_ID: pc_id,
         Nano: None.into_proto(),

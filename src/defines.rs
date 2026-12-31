@@ -29,6 +29,7 @@ pub const ID_TIME_MACHINE_WARP: i32 = 28;
 pub const FUTURE_END_LEVEL: i16 = 4;
 pub const ID_OVERWORLD: u32 = 0;
 pub const ID_GUMBALL: i16 = 119;
+pub const ID_NANO_SUMMONER: i16 = 183;
 
 pub const TYPE_NANO_MACHINE: i32 = 640;
 pub const TYPE_GUIDE_CHANGER: i32 = 3035;

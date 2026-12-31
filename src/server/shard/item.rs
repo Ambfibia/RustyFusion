@@ -103,9 +103,8 @@ pub fn item_move(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState)
     let player = state.get_player_mut(pc_id).unwrap();
     if ((location_from == ItemLocation::Equip && slot_from == EQUIP_SLOT_VEHICLE as usize)
         || (location_to == ItemLocation::Equip && slot_to == EQUIP_SLOT_VEHICLE as usize))
-        && player.vehicle_speed.is_some()
+        && player.dismount_vehicle()
     {
-        player.vehicle_speed = None;
         helpers::broadcast_state(pc_id, player.get_state_bit_flag(), state);
         let pkt = sP_FE2CL_PC_VEHICLE_OFF_SUCC::default();
         clients

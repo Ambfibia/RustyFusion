@@ -690,7 +690,7 @@ fn do_warp(
         }
 
         // force vehicle dismount
-        player.vehicle_speed = None;
+        player.dismount_vehicle();
 
         // generic NPC warp packet for players that are warping along.
         // caller should reply with the correct packet for the initiator

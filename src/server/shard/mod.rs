@@ -270,6 +270,7 @@ pub fn handle_packet<'a>(
             P_CL2FE_PC_STREETSTALL_REQ_CANCEL => item::streetstall_cancel(clients.get_sender()),
             //
             P_CL2FE_REQ_NANO_EQUIP => nano::nano_equip(pkt, &clients, state),
+            P_CL2FE_REQ_NANO_PRESET => nano::nano_preset(pkt, clients.get_sender(), state),
             P_CL2FE_REQ_NANO_UNEQUIP => nano::nano_unequip(pkt, &clients, state),
             P_CL2FE_REQ_NANO_ACTIVE => nano::nano_active(pkt, &clients, state),
             P_CL2FE_REQ_NANO_TUNE => nano::nano_tune(pkt, clients.get_sender(), state),

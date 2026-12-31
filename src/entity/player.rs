@@ -821,6 +821,57 @@ impl Player {
         Ok(())
     }
 
+    /// Validate the complete locally saved preset before spending a Nano Summoner.
+    /// The station and its individual slot operations are never unlocked by this item.
+    pub(crate) fn use_nano_summoner(
+        &mut self,
+        inventory_slot: usize,
+        nanos: [i32; SIZEOF_NANO_CARRY_SLOT as usize],
+    ) -> FFResult<Option<Item>> {
+        let invalid = || FFError::build(Severity::Warning, "Invalid Nano preset".into());
+        if self.is_dead() || self.nano_data.as_slots().map(i32::from) == nanos {
+            return Err(invalid());
+        }
+        let mut equipped = [None; SIZEOF_NANO_CARRY_SLOT as usize];
+        for (index, id) in nanos.into_iter().enumerate() {
+            if id == 0 {
+                continue;
+            }
+            let id = i16::try_from(id).map_err(|_| invalid())?;
+            if id < 0
+                || equipped.contains(&Some(id))
+                || self.get_nano(id).and_then(Nano::get_skill).is_none()
+            {
+                return Err(invalid());
+            }
+            equipped[index] = Some(id);
+        }
+
+        let slot = self.get_item_mut(ItemLocation::Inven, inventory_slot)?;
+        // The wire reply only admits a plain stack without an expiry or appearance.
+        let mut expected = Item::new(ItemType::General, ID_NANO_SUMMONER);
+        expected.quantity = slot.map_or(0, |item| item.quantity);
+        if *slot != Some(expected)
+            || !(1..=expected.get_stats()?.max_stack_size).contains(&expected.quantity)
+        {
+            return Err(FFError::build(
+                Severity::Warning,
+                "Missing Nano Summoner".into(),
+            ));
+        }
+        Item::split_items(slot, 1);
+        let remaining = *slot;
+        // Remove the previous Nano's passive effect while its original slot is still intact.
+        if self
+            .get_active_nano_slot()
+            .is_some_and(|i| self.nano_data.equipped_ids[i] != equipped[i])
+        {
+            self.deactivate_nano();
+        }
+        self.nano_data.equipped_ids = equipped;
+        Ok(remaining)
+    }
+
     pub fn set_nano(&mut self, nano: Nano) {
         self.nano_data.nano_inventory.insert(nano.get_id(), nano);
     }
@@ -1146,6 +1197,15 @@ impl Player {
             },
             Nano: self.get_active_nano().into_proto(),
         }
+    }
+
+    pub(crate) fn dismount_vehicle(&mut self) -> bool {
+        if self.vehicle_speed.take().is_none() {
+            return false;
+        }
+        self.vehicle_moved_at = None;
+        self.vehicle_ready_at = Some(Instant::now() + Duration::from_secs(5));
+        true
     }
 
     pub fn get_state_bit_flag(&self) -> i8 {
