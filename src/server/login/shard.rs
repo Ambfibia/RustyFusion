@@ -192,7 +192,7 @@ pub fn update_pc_statuses(
     let count = pkt.iCnt;
     let shard_id = client.get_shard_id().expect("Packet filter failed");
 
-    state.clear_shard_players(shard_id);
+    let previous = state.take_shard_players(shard_id);
     for _ in 0..count {
         let data: &sPlayerMetadata = reader.get_struct()?;
         let player_uid = data.iPC_UID;
@@ -205,6 +205,11 @@ pub fn update_pc_statuses(
             channel: data.iChannelNum as u8,
         };
         state.set_player_shard(player_uid, player_data, shard_id);
+        // A message may have been queued on another shard after loading
+        // completed but before this login server knew the new player's shard.
+        if !previous.contains_key(&player_uid) {
+            client.send_packet(P_LS2FE_BUDDY_INBOX, &BuddyInbox { recipient: player_uid });
+        }
     }
 
     Ok(())

@@ -70,6 +70,16 @@ impl Packet {
         })
     }
 
+    pub(crate) fn character_info(
+        info: &sP_LS2CL_REP_CHAR_INFO,
+        guide: crate::enums::PlayerGuide,
+    ) -> FFResult<Self> {
+        // 0104 reserves one alignment byte between iSlot and the 16-bit iLevel.
+        let mut payload = struct_to_bytes(info).to_vec();
+        payload[1] = guide as u8;
+        Self::from_payload(PacketID::P_LS2CL_REP_CHAR_INFO, &payload)
+    }
+
     pub(crate) fn from_payload(id: PacketID, payload: &[u8]) -> FFResult<Self> {
         let mut builder = PacketBuilder::new(id);
         builder.buf.push_bytes(payload)?;
@@ -394,6 +404,9 @@ pub enum PacketID {
     // Retrobution (FFOne) extension
     P_CL2FE_WORLD_EDIT = 0x130000b0,
     P_CL2FE_REQ_NANO_PRESET = 0x130000b1,
+    P_CL2FE_REQ_NANO_CONVERT = 0x130000b2,
+    P_CL2FE_PLAYER_POSE = 0x130000b3,
+    P_CL2FE_BUDDY_MESSAGE_ACK = 0x130000c0,
     P_CL2FE_REQ_PC_BARBER_OPEN = 0x130000a5,
     P_CL2FE_REQ_PC_BARBER_CONFIRM = 0x130000a6,
     P_CL2FE_REQ_AMBIENT_BARK = 0x130000a8,
@@ -721,6 +734,12 @@ pub enum PacketID {
     P_FE2CL_RADAR_TARGET = 0x31000153,
     P_FE2CL_REP_NANO_PRESET_SUCC = 0x31000154,
     P_FE2CL_REP_NANO_PRESET_FAIL = 0x31000155,
+    P_FE2CL_REP_NANO_CONVERT_SUCC = 0x31000156,
+    P_FE2CL_REP_NANO_CONVERT_FAIL = 0x31000157,
+    P_FE2CL_NPC_DIALOGUE_EDIT = 0x31000158,
+    P_FE2CL_BUDDY_MESSAGE = 0x31000170,
+    P_FE2CL_WORLD_RATE = 0x31000159,
+    P_FE2CL_PLAYER_POSE = 0x3100015a,
     P_FE2CL_NPC_MAP_INVALIDATE = 0x31000141,
     P_FE2CL_MISSION_PAGE = 0x31000148,
     P_FE2CL_REP_PRESENT_NPC_TYPES = 0x31000137, // 822083895
@@ -771,6 +790,7 @@ pub enum PacketID {
     P_LS2FE_REQ_BUDDY_WARP = 0x23000012,          // 587202578
     P_LS2FE_REP_BUDDY_WARP_SUCC = 0x23000013,     // 587202579
     P_LS2FE_REP_BUDDY_WARP_FAIL = 0x23000014,     // 587202580
+    P_LS2FE_BUDDY_INBOX = 0x23000015,
 
     P_FE2LS_REQ_CONNECT = 0x32000001,                  // 838860801
     P_FE2LS_REP_LIVE_CHECK = 0x32000002,               // 838860802
@@ -795,9 +815,34 @@ pub enum PacketID {
     P_FE2LS_REQ_BUDDY_WARP = 0x32000015,               // 838860821
     P_FE2LS_REP_BUDDY_WARP_SUCC = 0x32000016,          // 838860822
     P_FE2LS_REP_BUDDY_WARP_FAIL = 0x32000017,          // 838860823
+    P_FE2LS_BUDDY_INBOX = 0x32000018,
 }
 
 // custom packets
+
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct BuddyInbox {
+    pub recipient: i64,
+}
+impl FFPacket for BuddyInbox {}
+
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct BuddyMessageDelivery {
+    pub id: i64,
+    pub sender: i64,
+    pub recipient: i64,
+    pub text: [u16; 128],
+}
+impl FFPacket for BuddyMessageDelivery {}
+
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct BuddyMessageAck {
+    pub id: i64,
+}
+impl FFPacket for BuddyMessageAck {}
 
 #[repr(packed(4))]
 #[repr(C)]
@@ -1309,6 +1354,37 @@ pub struct sP_FE2CL_WORLD_TIME {
 }
 impl FFPacket for sP_FE2CL_WORLD_TIME {}
 
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct WorldRate {
+    pub elapsed_ms: i32,
+    pub minutes_per_second: f32,
+}
+impl FFPacket for WorldRate {}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct PlayerPose {
+    pub nano_percent: u8,
+    pub flags: u8,
+    pub pitch: i8,
+    pub yaw: i8,
+}
+impl Default for PlayerPose {
+    fn default() -> Self {
+        Self { nano_percent: 100, flags: 0, pitch: 0, yaw: 0 }
+    }
+}
+impl FFPacket for PlayerPose {}
+
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct PeerPose {
+    pub player_id: i32,
+    pub pose: PlayerPose,
+}
+impl FFPacket for PeerPose {}
+
 /// Private to one player. Four zeroes remove the marker.
 #[repr(C, packed(4))]
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
@@ -1337,6 +1413,25 @@ pub struct NanoPresetReply {
     pub active_slot: i32,
 }
 impl FFPacket for NanoPresetReply {}
+
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct NanoConvertRequest {
+    pub inventory_slot: i32,
+    pub nano_id: i32,
+    pub style: i32,
+}
+impl FFPacket for NanoConvertRequest {}
+
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct NanoConvertReply {
+    pub inventory_slot: i32,
+    pub remaining: sItemBase,
+    pub nano_id: i32,
+    pub style: i32,
+}
+impl FFPacket for NanoConvertReply {}
 
 /// Streams the nano book to the client in chunks of 10. The client sizes its
 /// nano array from `bookSize`, which lets us exceed the 37 nanos the

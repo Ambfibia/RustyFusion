@@ -287,7 +287,7 @@ Password must be 8-32 characters long and contain only letters, numbers, or spec
 
         state.start_session(account, players.iter().cloned(), fe_key);
 
-        players.iter().for_each(|player| {
+        for player in &players {
             let pos = player.get_position();
             let pkt = sP_LS2CL_REP_CHAR_INFO {
                 iSlot: player.get_slot_num() as i8,
@@ -299,8 +299,8 @@ Password must be 8-32 characters long and contain only letters, numbers, or spec
                 iZ: pos.z,
                 aEquip: player.get_equipped().map(Option::<Item>::into_proto),
             };
-            client.send_packet(P_LS2CL_REP_CHAR_INFO, &pkt);
-        });
+            client.send_payload(Packet::character_info(&pkt, player.get_guide())?);
+        }
         Ok(())
     })
     .await

@@ -25,6 +25,8 @@ pub enum PathState {
 pub struct Path {
     points: Vec<PathPoint>,
     cycle: bool,
+    #[serde(default)]
+    pub(crate) run: bool,
     idx: usize,
     state: PathState,
 }
@@ -34,6 +36,7 @@ impl Path {
         Self {
             points,
             cycle,
+            run: false,
             idx: 0,
             state: PathState::Pending,
         }
@@ -47,6 +50,7 @@ impl Path {
                 stop_ticks: 0,
             }],
             cycle: false,
+            run: false,
             idx: 0,
             state: PathState::Pending,
         }
@@ -60,6 +64,10 @@ impl Path {
 
     pub fn get_points(&self) -> &[PathPoint] {
         &self.points
+    }
+
+    pub(crate) fn is_cyclic(&self) -> bool {
+        self.cycle
     }
 
     pub fn get_total_length(&self) -> u32 {

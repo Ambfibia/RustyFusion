@@ -2,11 +2,13 @@ INSERT INTO nanos (
     playerid,
     id,
     skill,
-    stamina
+    stamina,
+    styleoverride
 )
 VALUES (
     $1,
     $2,
     $3,
-    $4
+    $4,
+    $5
 );

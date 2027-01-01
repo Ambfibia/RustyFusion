@@ -268,7 +268,7 @@ impl Nanocom {
         for (id, nano) in &self.nano_inventory {
             let idx = *id as usize;
             if idx < SIZEOF_NANO_BANK_SLOT as usize {
-                bank[idx] = Some(nano).into_proto();
+                bank[idx] = nano.presentation_entry();
             }
         }
         bank
@@ -282,7 +282,7 @@ impl Nanocom {
         for (id, nano) in &self.nano_inventory {
             let idx = *id as usize;
             if idx < book_size {
-                book[idx] = Some(nano).into_proto();
+                book[idx] = nano.presentation_entry();
             }
         }
         book
@@ -653,6 +653,7 @@ pub struct Player {
     pub last_name: String,
     client: Option<FFClient>,
     pub perms: i16,
+    pub(crate) pose: PlayerPose,
     pub(crate) player_only: bool,
     pub user_view:bool,
     pub native_stage:crate::mission_stage::PlayerStage,
@@ -847,20 +848,7 @@ impl Player {
             equipped[index] = Some(id);
         }
 
-        let slot = self.get_item_mut(ItemLocation::Inven, inventory_slot)?;
-        // The wire reply only admits a plain stack without an expiry or appearance.
-        let mut expected = Item::new(ItemType::General, ID_NANO_SUMMONER);
-        expected.quantity = slot.map_or(0, |item| item.quantity);
-        if *slot != Some(expected)
-            || !(1..=expected.get_stats()?.max_stack_size).contains(&expected.quantity)
-        {
-            return Err(FFError::build(
-                Severity::Warning,
-                "Missing Nano Summoner".into(),
-            ));
-        }
-        Item::split_items(slot, 1);
-        let remaining = *slot;
+        let remaining = self.consume_nano_item(inventory_slot, ID_NANO_SUMMONER)?;
         // Remove the previous Nano's passive effect while its original slot is still intact.
         if self
             .get_active_nano_slot()
@@ -869,6 +857,37 @@ impl Player {
             self.deactivate_nano();
         }
         self.nano_data.equipped_ids = equipped;
+        Ok(remaining)
+    }
+
+    fn consume_nano_item(&mut self, inventory_slot: usize, item_id: i16) -> FFResult<Option<Item>> {
+        let slot = self.get_item_mut(ItemLocation::Inven, inventory_slot)?;
+        // The wire reply only admits a plain stack without an expiry or appearance.
+        let mut expected = Item::new(ItemType::General, item_id);
+        expected.quantity = slot.map_or(0, |item| item.quantity);
+        if *slot != Some(expected)
+            || !(1..=expected.get_stats()?.max_stack_size).contains(&expected.quantity)
+        {
+            return Err(FFError::build(Severity::Warning, "Invalid Nano item stack".into()));
+        }
+        Item::split_items(slot, 1);
+        Ok(*slot)
+    }
+
+    pub(crate) fn convert_nano(
+        &mut self,
+        inventory_slot: usize,
+        nano_id: i32,
+        style: CombatStyle,
+    ) -> FFResult<Option<Item>> {
+        let invalid = || FFError::build(Severity::Warning, "Invalid Nano conversion".into());
+        let nano = self.get_active_nano().ok_or_else(invalid)?;
+        if self.is_dead() || i32::from(nano.get_id()) != nano_id || nano.style()? == style {
+            return Err(invalid());
+        }
+        let remaining = self.consume_nano_item(inventory_slot, ID_NANO_CONVERTER)?;
+        // Keep the summoned instance, including its tune, passive and cooldown.
+        self.get_active_nano_mut().unwrap().style_override = Some(style);
         Ok(remaining)
     }
 
@@ -1255,7 +1274,7 @@ impl Player {
             iZ: pos.z,
             iAngle: self.rotation,
             ItemEquip: self.inventory.equipped.map(Option::<Item>::into_proto),
-            Nano: self.get_active_nano().into_proto(),
+            Nano: self.get_active_nano().map(Nano::presentation_entry).unwrap_or_default(),
             eRT: if self.skyway_ride.is_some() { RideType::Wyvern } else { RideType::None } as i32,
         }
     }
@@ -2463,7 +2482,7 @@ impl Combatant for Player {
     }
 
     fn get_style(&self) -> Option<CombatStyle> {
-        self.get_active_nano().map(|n| n.get_stats().unwrap().style)
+        self.get_active_nano().map(|n| n.style().unwrap())
     }
 
     fn get_team(&self) -> CombatantTeam {
@@ -2628,6 +2647,11 @@ impl Entity for Player {
             PCAppearanceData: self.get_appearance_data(),
         };
         client.send_packet(PacketID::P_FE2CL_PC_NEW, &pkt);
+        if self.pose != PlayerPose::default() {
+            client.send_packet(P_FE2CL_PLAYER_POSE, &PeerPose {
+                player_id: self.get_player_id(), pose: self.pose,
+            });
+        }
     }
 
     fn send_exit(&self, client: &FFClient) {

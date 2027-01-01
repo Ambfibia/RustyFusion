@@ -8,6 +8,7 @@ on:
       - src/**
       - sql/**
       - tabledata/**
+      - codes.json
       - Cargo.toml
       - Cargo.lock
   pull_request:
@@ -17,6 +18,7 @@ on:
       - src/**
       - sql/**
       - tabledata/**
+      - codes.json
       - Cargo.toml
       - Cargo.lock
   workflow_dispatch:
@@ -68,6 +70,7 @@ jobs:
             shard
             hybrid
             config.toml
+            codes.json
             docker-compose.yml
             LICENSE
             sql/*.sql
@@ -100,6 +103,7 @@ jobs:
             shard
             hybrid
             config.toml
+            codes.json
             LICENSE
             sql/
             scripts/

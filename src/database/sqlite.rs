@@ -153,6 +153,8 @@ impl SqliteDatabase {
         // Additive migration also runs for existing databases.
         conn.interact(|conn| Self::exec(conn, "create_redeemed_codes", &[]))
             .await??;
+        conn.interact(|conn| Self::exec(conn, "create_buddy_messages", &[]))
+            .await??;
         conn.interact(|conn|Self::exec(conn,"create_native_mission_state",&[])).await??;
         conn.interact(Self::migrate_player_columns).await??;
         Ok(Self { pool, path })
@@ -175,6 +177,14 @@ impl SqliteDatabase {
         )?;
         if !has_player_only {
             Self::exec_in(&tx, "migrate_player_only", &[])?;
+        }
+        let has_style: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('Nanos') WHERE lower(name) = 'styleoverride')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_style {
+            Self::exec_in(&tx, "migrate_nano_style", &[])?;
         }
         tx.commit()?;
         Ok(())
@@ -433,6 +443,7 @@ impl SqliteDatabase {
                         &(nano_raw.iID as Int),
                         &(nano_raw.iSkillID as Int),
                         &(nano_raw.iStamina as Int),
+                        &nano.style_override.map_or(-1, |style| style as Int),
                     ]
                     .iter()
                     .copied(),
@@ -559,9 +570,12 @@ impl SqliteDatabase {
                 iSkillID: nano.get::<Int>("Skill") as i16,
                 iStamina: nano.get::<Int>("Stamina") as i16,
             };
-            let nano: Option<Nano> = nano_raw.into_proto();
-            if let Some(nano) = nano {
-                player.set_nano(nano);
+            if let Some(mut loaded) = Option::<Nano>::from_proto(nano_raw) {
+                let style = nano.get::<Int>("StyleOverride");
+                if style != -1 {
+                    loaded.style_override = Some(crate::enums::CombatStyle::try_from(style as i32)?);
+                }
+                player.set_nano(loaded);
             }
         }
 
@@ -1135,6 +1149,33 @@ impl DbImpl for SqliteDatabase {
         Ok(())
     }
 
+    async fn queue_buddy_message(&self, recipient: i64, sender: i64, text: &str, request_id: &str) -> FFResult<bool> {
+        let conn = self.pool.get().await?;
+        let (text, request_id) = (text.to_owned(), request_id.to_owned());
+        conn.interact(move |conn| {
+            Self::exec(conn, "queue_buddy_message", &[&recipient, &sender, &text, &request_id])
+                .map(|count| count > 0)
+        }).await?
+    }
+
+    async fn buddy_messages(&self, recipient: i64) -> FFResult<Vec<BuddyMessage>> {
+        let conn = self.pool.get().await?;
+        conn.interact(move |conn| {
+            let rows = Self::query(conn, "load_buddy_messages", &[&recipient])?;
+            Ok(rows.iter().map(|row| BuddyMessage {
+                id: row.get("MessageID"),
+                sender: row.get("SenderID"),
+                text: row.get("MessageText"),
+            }).collect())
+        }).await?
+    }
+
+    async fn acknowledge_buddy_message(&self, recipient: i64, id: i64) -> FFResult<()> {
+        let conn = self.pool.get().await?;
+        conn.interact(move |conn| Self::exec(conn, "ack_buddy_message", &[&recipient, &id])).await??;
+        Ok(())
+    }
+
     async fn get_unread_email_count(&self, pc_uid: BigInt) -> FFResult<Int> {
         let conn = self.pool.get().await?;
         conn.interact(move |conn| -> FFResult<Int> {
@@ -1302,7 +1343,9 @@ mod test {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE Players (PlayerID INTEGER PRIMARY KEY, MentorCount INTEGER);
-             INSERT INTO Players VALUES (123, 0);",
+             INSERT INTO Players VALUES (123, 0);
+             CREATE TABLE Nanos (PlayerID INTEGER, ID INTEGER);
+             INSERT INTO Nanos VALUES (123, 6);",
         )
         .unwrap();
         SqliteDatabase::migrate_player_columns(&mut conn).unwrap();
@@ -1311,6 +1354,7 @@ mod test {
                 .unwrap()
         };
         assert_eq!(restriction(&conn), 0);
+        assert_eq!(conn.query_row("SELECT StyleOverride FROM Nanos", [], |row| row.get::<_, i32>(0)).unwrap(), -1);
         conn.execute("UPDATE Players SET PlayerOnly = 1", []).unwrap();
         SqliteDatabase::migrate_player_columns(&mut conn).unwrap();
         assert_eq!(restriction(&conn), 1);
@@ -1323,7 +1367,7 @@ mod test {
         let skip = |name: &str| {
             matches!(
                 name,
-                "create_tables.sql" | "reset_db.sql" | "migrate_mentor_count.sql" | "migrate_player_only.sql"
+                "create_tables.sql" | "reset_db.sql" | "migrate_mentor_count.sql" | "migrate_player_only.sql" | "migrate_nano_style.sql"
             )
         };
 

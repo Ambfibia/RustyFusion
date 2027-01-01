@@ -307,9 +307,9 @@ impl LoginServerState {
         self.shards.keys().copied().collect()
     }
 
-    pub fn clear_shard_players(&mut self, shard_id: i32) {
+    pub fn take_shard_players(&mut self, shard_id: i32) -> HashMap<i64, PlayerMetadata> {
         let shard = self.shards.get_mut(&shard_id).unwrap();
-        shard.players.clear();
+        std::mem::take(&mut shard.players)
     }
 
     pub fn set_player_shard(

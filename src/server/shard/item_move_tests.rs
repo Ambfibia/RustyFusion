@@ -111,7 +111,7 @@ fn equip_changes(pkts: &[Packet]) -> Vec<(i32, i32, Option<Item>)> {
         .filter(|p| p.id() == P_FE2CL_PC_EQUIP_CHANGE)
         .map(|p| {
             let e = p.get::<sP_FE2CL_PC_EQUIP_CHANGE>().unwrap();
-            let item: Option<Item> = Option::<Item>::try_from_proto({ e.EquipSlotItem }).unwrap();
+            let item: Option<Item> = Option::<Item>::try_from_proto(e.EquipSlotItem).unwrap();
             ({ e.iPC_ID }, { e.iEquipSlotNum }, item)
         })
         .collect()
@@ -914,6 +914,66 @@ fn bankers_open_their_own_vault_and_honor_stored_membership_cards() {
         assert!(bank_open(request(id), &client_map, &mut state).is_err());
         assert_eq!(drain(&mut owner)[0].id(), P_FE2CL_REP_PC_BANK_OPEN_FAIL);
     }
+}
+
+#[tokio::test]
+async fn nano_converter_validates_ownership_price_target_style_and_stack_before_use() {
+    use super::handle_packet;
+    use crate::{entity::{Combatant, NPC}, enums::CombatStyle, tabledata::tdata_get};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let (mut state, clients, mut owner, mut observer) = fixture();
+    let player = state.get_player_mut(1).unwrap();
+    player.set_taros(600000);
+    player.unlock_nano(1).unwrap().tune(Some(1));
+    player.change_nano(0, Some(1)).unwrap();
+    let position = player.get_position();
+    let instance = player.instance_id;
+    let npc_id = state.entity_map.gen_next_npc_id();
+    let npc = NPC::new(npc_id, 1982, position, 0, instance).unwrap();
+    state.entity_map.track(Box::new(npc), TickMode::Always);
+    let offer = tdata_get().get_vendor_data(1982).unwrap().as_arr().unwrap()[22];
+    assert_eq!((offer.item.iType, offer.item.iID, offer.fBuyCost), (7, 184, 200000.0));
+    assert_eq!(tdata_get().get_item_stats(184, ItemType::General).unwrap().max_stack_size, 3);
+    let state = Arc::new(Mutex::new(state));
+    let send = |pkt| handle_packet(pkt, 1, &clients, state.clone());
+    let mut item = offer.item;
+    item.iOpt = 3;
+    drain(&mut owner);
+    send(Packet::new(P_CL2FE_REQ_PC_VENDOR_ITEM_BUY, &sP_CL2FE_REQ_PC_VENDOR_ITEM_BUY {
+        iNPC_ID: npc_id, iVendorID: 1982, iListID: 22, Item: item, iInvenSlotNum: 48,
+    }).unwrap()).await.unwrap();
+    assert_eq!(drain(&mut owner)[0].id(), P_FE2CL_REP_PC_VENDOR_ITEM_BUY_SUCC);
+    assert_eq!(state.lock().await.get_player(1).unwrap().get_taros(), 0);
+    let words = |values: &[i32]| values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    let request = |values: &[i32]| Packet::from_payload(P_CL2FE_REQ_NANO_CONVERT, &words(values)).unwrap();
+    assert_eq!(P_CL2FE_REQ_NANO_CONVERT as u32, 0x130000b2);
+    assert!(send(request(&[48, 1, 0])).await.is_err());
+    assert_eq!(drain(&mut owner)[0].read_bytes(), words(&[0x31000157, 1]));
+    state.lock().await.get_player_mut(1).unwrap().activate_nano(0).unwrap();
+    for bad in [&[48, 1][..], &[48, 1, 0, 1], &[-1, 1, 0], &[47, 1, 0],
+        &[48, 2, 0], &[48, 65537, 0], &[48, 1, 1], &[48, 1, 3], &[48, 1, -1]] {
+        assert!(send(request(bad)).await.is_err());
+        assert_eq!(drain(&mut owner)[0].read_bytes(), words(&[0x31000157, 1]));
+    }
+    drain(&mut observer);
+    for (count, style) in [(2, CombatStyle::Adaptium), (1, CombatStyle::Cosmix), (0, CombatStyle::Blastons)] {
+        send(request(&[48, 1, style as i32])).await.unwrap();
+        let stack = if count == 0 { 0 } else { 7 | (184 << 16) };
+        assert_eq!(drain(&mut owner)[0].read_bytes(), words(&[0x31000156, 48, stack, count, 0, 1, style as i32]));
+        let state = state.lock().await;
+        let player = state.get_player(1).unwrap();
+        assert_eq!(Combatant::get_style(player), Some(style));
+        assert_eq!(player.get_active_nano().unwrap().selected_skill, Some(1));
+        let packed = ((style as i16 + 1) << 8) | 150;
+        assert_eq!({ player.nano_data.as_bank()[1].iStamina }, packed);
+        assert_eq!({ player.get_appearance_data().Nano.iStamina }, packed);
+        let updates = drain(&mut observer);
+        assert_eq!(updates[0].id(), P_FE2CL_NANO_ACTIVE);
+        assert_eq!({ updates[0].get::<sP_FE2CL_NANO_ACTIVE>().unwrap().Nano.iStamina }, packed);
+    }
+    assert!(send(request(&[48, 1, 0])).await.is_err());
 }
 
 #[tokio::test]

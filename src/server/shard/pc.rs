@@ -28,6 +28,25 @@ use crate::{
 #[path = "movement_tests.rs"]
 mod movement_tests;
 
+pub fn player_pose(pkt: Packet, client: &FFClient, state: &mut ShardServerState) -> FFResult<()> {
+    let player_id = client.get_player_id()?;
+    let pose = *pkt.get::<PlayerPose>()?;
+    if pkt.read_bytes().len() != 8 || !(50..=100).contains(&pose.nano_percent)
+        || pose.flags & !3 != 0 || !(-30..=30).contains(&pose.pitch) || !(-84..=84).contains(&pose.yaw)
+        || pose.flags & 2 == 0 && (pose.pitch != 0 || pose.yaw != 0)
+    {
+        return Err(FFError::build(Severity::Warning, "Invalid player pose".into()));
+    }
+    let player = state.get_player_mut(player_id)?;
+    if player.pose == pose { return Ok(()); }
+    player.pose = pose;
+    let update = PeerPose { player_id, pose };
+    state.entity_map.for_each_around(EntityID::Player(player_id), |peer| {
+        peer.send_packet(P_FE2CL_PLAYER_POSE, &update);
+    });
+    Ok(())
+}
+
 pub async fn pc_enter(
     pkt: Packet,
     clients: &ClientMap<'_>,
@@ -147,6 +166,7 @@ pub async fn pc_enter(
 
     let client = clients.get_sender();
     player.set_player_id(pc_id);
+    player.buddy_list_synced = false;
     player.set_client(client.clone());
     client.set_client_type(ClientType::GameClient {
         account_id: login_data.iAccountID,
@@ -218,12 +238,14 @@ pub async fn pc_enter(
     // ...and the contents afterwards, while the client is loading
     let player = state.get_player(pc_id)?;
     send_nano_book(clients.get_sender(), player, false);
+    let elapsed_ms = state.entity_map.world_time_ms(Instant::now());
     client.send_packet(
         P_FE2CL_WORLD_TIME,
-        &sP_FE2CL_WORLD_TIME {
-            elapsed_ms: state.entity_map.world_time_ms(Instant::now()),
-        },
+        &sP_FE2CL_WORLD_TIME { elapsed_ms },
     );
+    if let Some(minutes_per_second) = state.entity_map.world_rate {
+        client.send_packet(P_FE2CL_WORLD_RATE, &WorldRate { elapsed_ms, minutes_per_second });
+    }
 
     Ok(())
 }
@@ -338,7 +360,7 @@ pub fn pc_loading_complete(
         }
         player.time_travel = None;
     }
-    state.entity_map.editor.sync_missions(client)?;
+    state.entity_map.editor.sync_edits(client)?;
 
     // map info sync
     if map_num != ID_OVERWORLD {
@@ -373,18 +395,22 @@ pub fn pc_loading_complete(
     // we only want to do this once and we can't do it on initial load
     let player = state.get_player_mut(pc_id).unwrap();
     if !player.buddy_list_synced {
-        let buddy_info = player.get_all_buddy_info();
+        // A duplicate login can retain holes in the live list. Warp, remove
+        // and block requests must continue to refer to the original slots.
+        let count = (0..SIZEOF_BUDDYLIST_SLOT as usize)
+            .rfind(|&slot| player.get_buddy_at_slot(slot).is_some())
+            .map_or(0, |slot| slot + 1);
         let mut buddy_list_pkt = PacketBuilder::new(P_FE2CL_REP_PC_BUDDYLIST_INFO_SUCC).with(
             &sP_FE2CL_REP_PC_BUDDYLIST_INFO_SUCC {
                 iID: unused!(),
                 iPCUID: unused!(),
                 iListNum: 0, // we don't need to chunk the buddy list
-                iBuddyCnt: buddy_info.len() as i8,
+                iBuddyCnt: count as i8,
             },
         );
 
-        for entry in buddy_info {
-            let buddy_pkt: sBuddyBaseInfo = entry.into();
+        for slot in 0..count {
+            let buddy_pkt = player.get_buddy_at_slot(slot).cloned().map(sBuddyBaseInfo::from).unwrap_or_default();
             buddy_list_pkt.push(&buddy_pkt);
         }
 

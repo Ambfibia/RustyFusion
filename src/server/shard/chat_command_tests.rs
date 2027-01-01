@@ -762,6 +762,25 @@ fn whois_requires_access_and_unknown_slash_commands_stay_out_of_chat() {
 }
 
 #[test]
+fn timescale_is_shared_and_rejects_invalid_or_unprivileged_commands() {
+    let mut f = fixture(99, 5);
+    f.chat("/timescale 2");
+    assert_eq!(f.state.entity_map.world_rate, None);
+    f.state.get_player_mut(1).unwrap().perms = 50;
+    for command in ["/timescale", "/timescale -1", "/timescale NaN", "/timescale inf", "/timescale 1 2"] {
+        f.chat(command);
+        assert_eq!(f.state.entity_map.world_rate, None);
+    }
+    f.chat("/timescale 1,5");
+    assert_eq!(f.state.entity_map.world_rate, Some(1.5));
+    let peer = drain(&mut f.observer_rx);
+    let rate = peer.iter().find(|p| p.id() == P_FE2CL_WORLD_RATE).unwrap();
+    assert_eq!(&rate.read_bytes()[8..], &1.5_f32.to_le_bytes());
+    f.chat("/timescale 0");
+    assert_eq!(f.state.entity_map.world_rate, Some(0.0));
+}
+
+#[test]
 fn help_and_redeem_route_for_normal_muted_players_without_broadcast() {
     let mut f = fixture(99, 5);
     f.state.get_player_mut(1).unwrap().freechat_muted = true;

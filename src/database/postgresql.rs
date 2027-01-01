@@ -109,7 +109,9 @@ impl PostgresDatabase {
         }
 
         Self::exec(&mut db_client, "create_redeemed_codes", &[]).await?;
+        Self::exec(&mut db_client, "create_buddy_messages", &[]).await?;
         Self::exec(&mut db_client,"create_native_mission_state",&[]).await?;
+        Self::exec(&mut db_client, "migrate_nano_style", &[]).await?;
         let columns = db_client
             .query_one(
                 "SELECT bool_or(attname = 'mentorcount'), bool_or(attname = 'playeronly')
@@ -364,6 +366,7 @@ impl PostgresDatabase {
                         &(nano_raw.iID as Int),
                         &(nano_raw.iSkillID as Int),
                         &(nano_raw.iStamina as Int),
+                        &nano.style_override.map_or(-1, |style| style as Int),
                     ],
                 )
                 .await?;
@@ -485,9 +488,12 @@ impl PostgresDatabase {
                 iSkillID: nano.get::<_, Int>("Skill") as i16,
                 iStamina: nano.get::<_, Int>("Stamina") as i16,
             };
-            let nano: Option<Nano> = nano_raw.into_proto();
-            if let Some(nano) = nano {
-                player.set_nano(nano);
+            if let Some(mut loaded) = Option::<Nano>::from_proto(nano_raw) {
+                let style = nano.get::<_, Int>("StyleOverride");
+                if style != -1 {
+                    loaded.style_override = Some(crate::enums::CombatStyle::try_from(style as i32)?);
+                }
+                player.set_nano(loaded);
             }
         }
 
@@ -1054,6 +1060,28 @@ impl DbImpl for PostgresDatabase {
         let mut client = self.get_client().await?;
         let updated: u64 = Self::exec(&mut client, "delete_player", &[&pc_uid]).await?;
         assert_eq!(updated, 1);
+        Ok(())
+    }
+
+    async fn queue_buddy_message(&self, recipient: i64, sender: i64, text: &str, request_id: &str) -> FFResult<bool> {
+        let mut client = self.get_client().await?;
+        let count = Self::exec(&mut client, "queue_buddy_message", &[&recipient, &sender, &text, &request_id]).await?;
+        Ok(count > 0)
+    }
+
+    async fn buddy_messages(&self, recipient: i64) -> FFResult<Vec<BuddyMessage>> {
+        let client = self.get_client().await?;
+        let rows = Self::query(&client, "load_buddy_messages", &[&recipient]).await?;
+        Ok(rows.iter().map(|row| BuddyMessage {
+            id: row.get(0),
+            sender: row.get(1),
+            text: row.get(2),
+        }).collect())
+    }
+
+    async fn acknowledge_buddy_message(&self, recipient: i64, id: i64) -> FFResult<()> {
+        let mut client = self.get_client().await?;
+        Self::exec(&mut client, "ack_buddy_message", &[&recipient, &id]).await?;
         Ok(())
     }
 

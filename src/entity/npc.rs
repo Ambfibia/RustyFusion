@@ -229,7 +229,10 @@ impl NPC {
     fn send_view_settings(&self, client: &FFClient, hidden: bool, scenery: bool) {
         let flags = i32::from(hidden)
             | (i32::from(self.map_icon && !scenery) << 1)
-            | (i32::from(!self.interactable || scenery) << 2);
+            | (i32::from(!self.interactable || scenery) << 2)
+            // Same-instance escorts may also be non-interactive. Distinguish them
+            // from projections that cannot block movement or be targeted at all.
+            | (i32::from(scenery) << 3);
         client.send_packet(P_FE2CL_NPC_EDITOR_SETTINGS, &crate::net::packet::NpcEditorSettings {
             id: self.id, flags, scale: self.scale,
         });
@@ -238,7 +241,7 @@ impl NPC {
     pub fn tick_movement_along_path(npc_id: i32, path: &mut Path, state: &mut ShardServerState) {
         let npc = state.get_npc(npc_id).unwrap();
         let stats = tdata_get().get_npc_stats(npc.ty).unwrap();
-        let authored_walk = npc.authored_path.as_ref().is_some_and(|authored|
+        let authored_walk = !path.run && npc.authored_path.as_ref().is_some_and(|authored|
             authored.get_points() == path.get_points())
             && npc.target_id.is_none() && !npc.retreating && npc.mission_escort.is_none();
         let mut speed = path.get_speed();
@@ -278,7 +281,7 @@ impl NPC {
             } else {
                 stats.walk_speed
             };
-            let move_style = if !authored_walk && speed > walk_speed {
+            let move_style = if path.run || !authored_walk && speed > walk_speed {
                 MoveStyle::Run
             } else {
                 MoveStyle::Walk

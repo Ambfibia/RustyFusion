@@ -83,6 +83,30 @@ pub fn handle_packet<'a>(
         }
 
         match pkt_id {
+            P_CL2FE_REQ_PC_LOADING_COMPLETE => {
+                let mut world = state.lock().await;
+                let player = world.get_player(clients.get_sender().get_player_id()?)?;
+                let first = !player.buddy_list_synced;
+                let uid = player.get_uid();
+                pc::pc_loading_complete(pkt, &clients, &mut world)?;
+                drop(world);
+                if first {
+                    chat::deliver_buddy_messages(uid, &state, db_get()).await?;
+                }
+                return Ok(());
+            }
+            P_CL2FE_REQ_SEND_BUDDY_FREECHAT_MESSAGE | P_CL2FE_REQ_SEND_BUDDY_MENUCHAT_MESSAGE => {
+                return chat::send_buddy_message(pkt, &clients, &state, db_get()).await;
+            }
+            P_LS2FE_BUDDY_INBOX => {
+                if !matches!(clients.get_sender().get_client_type(), ClientType::LoginServer) {
+                    return Err(FFError::build(Severity::Warning, "Unexpected buddy inbox notification".into()));
+                }
+                return chat::deliver_buddy_messages(pkt.get::<BuddyInbox>()?.recipient, &state, db_get()).await;
+            }
+            P_CL2FE_BUDDY_MESSAGE_ACK => {
+                return chat::acknowledge_buddy_message(pkt, &clients, &state, db_get()).await;
+            }
             P_CL2FE_REQ_PC_TIME_TO_GO_WARP => return transport::time_to_go_warp(pkt, &clients, &state, db_get()).await,
             P_LS2FE_REP_BUDDY_WARP_SUCC => return login::login_buddy_warp_succ(pkt, &state).await,
             P_CL2FE_REQ_SET_PC_BLOCK => return buddy::set_pc_block(pkt, &clients, &state).await,
@@ -130,7 +154,6 @@ pub fn handle_packet<'a>(
             P_CL2LS_REQ_LOGIN => wrong_server(pkt, clients.get_sender()),
             //
             P_CL2FE_REQ_PC_ENTER => unreachable!(),
-            P_CL2FE_REQ_PC_LOADING_COMPLETE => pc::pc_loading_complete(pkt, &clients, state),
             P_CL2FE_REQ_PC_CHANNEL_NUM => pc::pc_channel_num(clients.get_sender(), state),
             P_CL2FE_REQ_CHANNEL_INFO => pc::pc_channel_info(clients.get_sender(), state),
             P_CL2FE_REQ_PC_WARP_CHANNEL => pc::pc_warp_channel(pkt, &clients, state),
@@ -217,12 +240,6 @@ pub fn handle_packet<'a>(
                 chat::send_group_menuchat_message(pkt, &clients, state)
             }
             P_CL2FE_REQ_PC_AVATAR_EMOTES_CHAT => chat::pc_avatar_emotes_chat(pkt, &clients, state),
-            P_CL2FE_REQ_SEND_BUDDY_FREECHAT_MESSAGE => {
-                chat::send_buddy_freechat_message(pkt, &clients, state)
-            }
-            P_CL2FE_REQ_SEND_BUDDY_MENUCHAT_MESSAGE => {
-                chat::send_buddy_menuchat_message(pkt, &clients, state)
-            }
             //
             P_CL2FE_REQ_PC_ATTACK_NPCs => combat::pc_attack_npcs(pkt, &clients, state, time),
             P_CL2FE_DOT_DAMAGE_ONOFF => crate::infection::on_off(pkt, &clients, state),
@@ -271,6 +288,8 @@ pub fn handle_packet<'a>(
             //
             P_CL2FE_REQ_NANO_EQUIP => nano::nano_equip(pkt, &clients, state),
             P_CL2FE_REQ_NANO_PRESET => nano::nano_preset(pkt, clients.get_sender(), state),
+            P_CL2FE_REQ_NANO_CONVERT => nano::nano_convert(pkt, clients.get_sender(), state),
+            P_CL2FE_PLAYER_POSE => pc::player_pose(pkt, clients.get_sender(), state),
             P_CL2FE_REQ_NANO_UNEQUIP => nano::nano_unequip(pkt, &clients, state),
             P_CL2FE_REQ_NANO_ACTIVE => nano::nano_active(pkt, &clients, state),
             P_CL2FE_REQ_NANO_TUNE => nano::nano_tune(pkt, clients.get_sender(), state),

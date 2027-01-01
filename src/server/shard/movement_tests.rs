@@ -45,6 +45,35 @@ fn packets(rx: &mut UnboundedReceiver<ClientMessage>) -> Vec<Packet> {
 }
 
 #[test]
+fn peer_pose_reaches_nearby_and_late_observers_and_rejects_bad_values() {
+    tdata_init().unwrap();
+    let mut state = ShardServerState::default();
+    let pos = Position::new(200_000, 200_000, -5056);
+    let (owner, mut rx) = place_player(&mut state, 1, pos);
+    let (_, mut peer) = place_player(&mut state, 2, pos);
+    packets(&mut rx);
+    packets(&mut peer);
+    let pose = PlayerPose { nano_percent: 67, flags: 3, pitch: -18, yaw: 79 };
+    let send = |state: &mut ShardServerState, data| {
+        player_pose(Packet::new(P_CL2FE_PLAYER_POSE, &data).unwrap(), &owner, state)
+    };
+    send(&mut state, pose).unwrap();
+    let verify = |list: Vec<Packet>| {
+        let frame = list.iter().find(|f| f.id() == P_FE2CL_PLAYER_POSE).unwrap();
+        assert_eq!(&frame.read_bytes()[4..], &[1, 0, 0, 0, 67, 3, 238, 79]);
+    };
+    verify(packets(&mut peer));
+    send(&mut state, pose).unwrap();
+    for bad in [PlayerPose { nano_percent: 49, ..pose }, PlayerPose { pitch: 31, ..pose },
+        PlayerPose { flags: 0, ..pose }, PlayerPose { yaw: -85, ..pose }] {
+        assert!(send(&mut state, bad).is_err());
+    }
+    assert!(packets(&mut peer).is_empty());
+    let (_, mut late) = place_player(&mut state, 3, pos);
+    verify(packets(&mut late));
+}
+
+#[test]
 fn overworld_edge_keeps_last_position_and_corrects_only_the_sender() {
     use crate::chunk::MAP_SIZE;
 
@@ -176,6 +205,65 @@ fn mounting_recalls_the_active_nano_only_after_vehicle_validation() {
     pc_vehicle_on(&sender, &mut state).unwrap();
     assert!(state.get_player(1).unwrap().vehicle_speed.is_some());
     assert_eq!(state.get_player(1).unwrap().vehicle_ready_at, None);
+}
+
+#[test]
+fn stationary_vehicle_turn_reaches_nearby_player_and_survives_stop() {
+    use crate::item::Item;
+
+    tdata_init().unwrap();
+    let mut state = ShardServerState::default();
+    state.entity_map = EntityMap::default();
+    let pos = Position::new(200_000, 200_000, -5056);
+    let (owner, mut rx) = place_player(&mut state, 1, pos);
+    let (peer, mut peer_rx) = place_player(&mut state, 2, pos);
+    let connections = HashMap::from([(1, owner), (2, peer)]);
+    let sender = ClientMap::new(1, &connections);
+    state.get_player_mut(1).unwrap()
+        .set_item(
+            ItemLocation::Equip,
+            EQUIP_SLOT_VEHICLE as usize,
+            Some(Item::new(ItemType::Vehicle, ID_KND_HOVERBOARD)),
+        )
+        .unwrap();
+    pc_vehicle_on(&sender, &mut state).unwrap();
+    packets(&mut rx);
+    packets(&mut peer_rx);
+
+    // Both steering inputs and the final neutral MOVE carry heading without travel.
+    for (angle, keys) in [(105, 3), (-45, 7), (-50, 0)] {
+        let turn = sP_CL2FE_REQ_PC_MOVE {
+            iX: pos.x, iY: pos.y, iZ: pos.z, iAngle: angle, cKeyValue: keys,
+            ..Default::default()
+        };
+        pc_move(
+            Packet::new(P_CL2FE_REQ_PC_MOVE, &turn).unwrap(),
+            &sender, &mut state, SystemTime::now(),
+        ).unwrap();
+        let observed = packets(&mut peer_rx);
+        assert_eq!(observed.iter().map(Packet::id).collect::<Vec<_>>(), [P_FE2CL_PC_MOVE]);
+        let movement = observed[0].get::<sP_FE2CL_PC_MOVE>().unwrap();
+        assert_eq!((movement.iID, movement.iAngle, movement.cKeyValue), (1, angle, keys));
+        assert_eq!(Position::new(movement.iX, movement.iY, movement.iZ), pos);
+        assert_eq!((movement.fVX, movement.fVY, movement.fVZ, movement.iSpeed), (0., 0., 0., 0));
+        let rider = state.get_player(1).unwrap();
+        assert_eq!((rider.get_position(), rider.get_rotation()), (pos, angle.rem_euclid(360)));
+        assert!(rider.vehicle_moved_at.is_none());
+    }
+
+    let stop = sP_CL2FE_REQ_PC_STOP { iX: pos.x, iY: pos.y, iZ: pos.z, iCliTime: 1 };
+    pc_stop(
+        Packet::new(P_CL2FE_REQ_PC_STOP, &stop).unwrap(),
+        &sender, &mut state, SystemTime::now(),
+    ).unwrap();
+    let observed = packets(&mut peer_rx);
+    assert_eq!(observed.iter().map(Packet::id).collect::<Vec<_>>(), [P_FE2CL_PC_STOP]);
+    let stopped = observed[0].get::<sP_FE2CL_PC_STOP>().unwrap();
+    assert_eq!((stopped.iID, stopped.iX, stopped.iY, stopped.iZ), (1, pos.x, pos.y, pos.z));
+    let rider = state.get_player(1).unwrap();
+    assert_eq!((rider.get_position(), rider.get_rotation()), (pos, 310));
+    assert!(rider.vehicle_speed.is_some());
+    assert!(packets(&mut rx).is_empty());
 }
 
 #[test]

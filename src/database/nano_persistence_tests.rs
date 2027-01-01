@@ -71,6 +71,7 @@ async fn retuned_skill_survives_reload_when_tune_differs_from_skill() {
     db.init_player(account.id, &player).await.unwrap();
     // Johnny Bravo tune 201 grants skill 13; the skill, not the tune, is stored
     player.unlock_nano(42).unwrap();
+    player.get_nano_mut(42).unwrap().style_override = Some(crate::enums::CombatStyle::Cosmix);
     player.tune_nano(42, Some(13)).unwrap();
     player.change_nano(1, Some(42)).unwrap();
     db.save_player(&player).await.unwrap();
@@ -84,6 +85,8 @@ async fn retuned_skill_survives_reload_when_tune_differs_from_skill() {
         .unwrap();
     let nano = loaded.get_nano(42).unwrap();
     assert_eq!(nano.selected_skill, Some(13));
+    assert_eq!(nano.style_override, Some(crate::enums::CombatStyle::Cosmix));
+    assert_eq!({ nano.presentation_entry().iStamina }, (3 << 8) | nano.get_stamina());
     assert_eq!(loaded.nano_data.as_slots(), [0, 42, 0]);
     assert!(nano.get_skill().is_some(), "stored skill resolves for use");
 }

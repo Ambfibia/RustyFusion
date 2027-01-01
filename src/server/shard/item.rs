@@ -992,7 +992,10 @@ fn use_gumball(
                 format!("No nano equipped in slot {}", nano_slot),
             )
         })?;
-    let nano_style = tdata_get().get_nano_stats(nano_id)?.style;
+    let nano_style = player
+        .get_nano(nano_id)
+        .ok_or_else(|| FFError::build(Severity::Warning, "Missing equipped Nano".into()))?
+        .style()?;
     if required_style.is_some_and(|style| nano_style != style) {
         return Err(FFError::build(
             Severity::Warning,

@@ -1151,6 +1151,10 @@ impl TableData {
     pub fn get_npc_path(&self, npc_type: i32) -> Option<Path> {
         self.path_data.npc_paths.get(&npc_type).cloned()
     }
+
+    pub(crate) fn npc_routes(&self) -> &HashMap<i32, Path> {
+        &self.path_data.npc_routes
+    }
     pub fn get_authored_npc_route(&self,id:i32)->Option<Path>{self.path_data.npc_routes.get(&id).map(Path::once)}
 
     pub fn get_slider_path(&self) -> Path {

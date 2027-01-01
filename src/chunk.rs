@@ -124,6 +124,8 @@ impl ChunkMap {
 pub struct EntityMap {
     pub(crate) editor: crate::server::shard::editor::WorldEditor,
     world_started: Instant,
+    world_phase: i32,
+    pub(crate) world_rate: Option<f32>,
     registry: HashMap<EntityID, RegistryEntry>,
     tickable: HashSet<EntityID>,
     players: HashSet<i32>,
@@ -139,9 +141,15 @@ pub struct EntityMap {
 impl EntityMap {
     /// Real milliseconds since in-game midnight, shared by every channel and instance.
     pub(crate) fn world_time_ms(&self, now: Instant) -> i32 {
-        const DAY_MS: u128 = 24 * 60 * 5_000;
-        let elapsed = now.duration_since(self.world_started).as_millis();
-        ((DAY_MS / 2 + elapsed) % DAY_MS) as i32
+        let elapsed = now.duration_since(self.world_started).as_millis() as f64;
+        let speed = self.world_rate.map_or(1.0, |rate| f64::from(rate) * 5.0);
+        ((f64::from(self.world_phase) + elapsed * speed) % 7_200_000.0) as i32
+    }
+
+    pub(crate) fn set_world_rate(&mut self, now: Instant, rate: f32) {
+        self.world_phase = self.world_time_ms(now);
+        self.world_started = now;
+        self.world_rate = Some(rate);
     }
 
     pub fn get_entity<T: Entity + 'static>(&self, id: EntityID) -> Option<&T> {
@@ -541,7 +549,7 @@ impl EntityMap {
     }
 
     // An infected square has a single public template and potentially many private
-    // race copies. Only public, friendly placements can be seen through its boundary.
+    // race copies. Only public placements can be seen through its boundary.
     // Keep these neighbours out of AI, mission, interaction and proximity queries.
     fn extend_zone_view(&self, id: EntityID, center: Option<ChunkCoords>, result: &mut HashSet<EntityID>) {
         let Some(center) = center else { return };
@@ -554,8 +562,10 @@ impl EntityMap {
             _ => return,
         };
         let scenery = |id: EntityID| {
-            self.is_friendly_npc(id) && self.get_entity::<NPC>(id).is_some_and(|npc| {
-                npc.private_owner.is_none() && !npc.summoned && npc.mission_escort.is_none()
+            use crate::enums::CombatantTeam;
+            matches!(id, EntityID::NPC(_)) && self.get_entity::<NPC>(id).is_some_and(|npc| {
+                matches!(npc.team, CombatantTeam::Friendly | CombatantTeam::Mob)
+                    && npc.private_owner.is_none() && !npc.summoned && npc.mission_escort.is_none()
             })
         };
         let range = get_visibility_range();
@@ -907,6 +917,8 @@ impl Default for EntityMap {
         Self {
             editor: Default::default(),
             world_started: Instant::now(),
+            world_phase: 3_600_000,
+            world_rate: None,
             registry: HashMap::new(),
             tickable: HashSet::new(),
             players: HashSet::new(),
@@ -1066,26 +1078,30 @@ mod tests {
         let pos = pos_for_chunk(66, 50); // XDT infected square (8, 6)
         let (pc, cell) = place_entity(&mut map, MockEntity::new_player(1, pos, world));
         let (runner, on_course) = place_entity(&mut map, MockEntity::new_player(2, pos, race));
-        let mut add_npc = |id, instance, private| {
-            let mut npc = NPC::new(id, 719, pos, 0, instance).unwrap();
+        let mut add_npc = |id, ty, instance, private| {
+            let mut npc = NPC::new(id, ty, pos, 0, instance).unwrap();
             npc.private_owner = private;
             let location = npc.get_chunk_coords();
             let id = map.track(Box::new(npc), TickMode::WhenLoaded);
             map.update(id, Some(location), true);
             id
         };
-        let local = add_npc(1, world, None);
-        let remote = add_npc(2, template, None);
-        add_npc(3, race, None);
-        add_npc(4, template, Some(1));
-        add_npc(5, InstanceID { channel_num: 2, ..template }, None);
-        add_npc(6, InstanceID { map_num: 7, ..template }, None);
+        let local = add_npc(1, 719, world, None);
+        let remote = add_npc(2, 719, template, None);
+        add_npc(3, 719, race, None);
+        add_npc(4, 719, template, Some(1));
+        add_npc(5, 719, InstanceID { channel_num: 2, ..template }, None);
+        add_npc(6, 719, InstanceID { map_num: 7, ..template }, None);
+        let local_mob = add_npc(7, 59, world, None);
+        let remote_mob = add_npc(8, 59, template, None);
+        add_npc(9, 59, template, Some(1));
+        add_npc(10, 59, race, None);
         let mut visible = HashSet::new();
         map.extend_zone_view(pc, Some(cell), &mut visible);
-        assert_eq!(visible, HashSet::from([remote]));
+        assert_eq!(visible, HashSet::from([remote, remote_mob]));
         visible.clear();
         map.extend_zone_view(runner, Some(on_course), &mut visible);
-        assert_eq!(visible, HashSet::from([local]));
+        assert_eq!(visible, HashSet::from([local, local_mob]));
         visible.clear();
         map.extend_zone_view(local, Some(cell), &mut visible);
         assert_eq!(visible, HashSet::from([runner]));
@@ -1093,6 +1109,11 @@ mod tests {
         assert!(map.validate_proximity(&[pc, remote], 100).is_err());
         assert!(map.validate_proximity(&[runner, local], 100).is_err());
         assert!(!map.get_tickable_ids().any(|id| id == remote));
+        assert!(!map.get_tickable_ids().any(|id| id == remote_mob));
+        assert!(!map.get_around_entity(remote_mob).contains(&pc));
+        assert!(!map.get_around_entity(local_mob).contains(&runner));
+        assert!(map.validate_proximity(&[pc, remote_mob], 100).is_err());
+        assert!(map.validate_proximity(&[runner, local_mob], 100).is_err());
     }
 
     #[test]
@@ -1117,7 +1138,7 @@ mod tests {
         player.set_client(client);
         player.set_position(pos);
         let pc = map.track(Box::new(player), TickMode::Always);
-        for (instance, expected) in [(world, 4), (template, 2), (world, 4)] {
+        for (instance, expected) in [(world, 12), (template, 2), (world, 12)] {
             map.get_entity_mut::<Player>(pc).unwrap().set_instance_id(instance);
             map.update(pc, Some(ChunkCoords::from_pos_inst(pos, instance)), true);
             let Ok(ClientMessage::SendPacket(enter)) = rx.try_recv() else { panic!("missing NPC entry") };
@@ -1421,6 +1442,17 @@ mod tests {
         place_entity(&mut map, far_npc);
         // The far NPC is in an unloaded chunk, shouldn't be counted
         assert_eq!(map.get_num_loaded_entities(), 2);
+    }
+
+    #[test]
+    fn world_time_changes_speed_without_jumping_and_can_pause() {
+        let mut world = EntityMap::default();
+        let at = world.world_started + std::time::Duration::from_secs(5);
+        world.set_world_rate(at, 2.5);
+        assert_eq!(world.world_time_ms(at), 3_605_000);
+        let later = at + std::time::Duration::from_secs(2);
+        world.set_world_rate(later, 0.0);
+        assert_eq!(world.world_time_ms(later + std::time::Duration::from_secs(8)), 3_630_000);
     }
 
     #[test]

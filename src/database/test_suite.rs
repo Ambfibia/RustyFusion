@@ -22,6 +22,7 @@ macro_rules! for_each_db_test {
         $macro!(test_player_selected);
         $macro!(test_player_delete);
         $macro!(test_email_round_trip);
+        $macro!(test_buddy_messages);
         $macro!(test_race_results);
     };
 }
@@ -372,6 +373,29 @@ pub async fn test_player_delete<D: DbImpl>(db: &Database<D>) {
 
     let after = db.load_player(acc.id, uid).await.unwrap();
     assert!(after.is_none(), "player should be gone after delete");
+}
+
+pub async fn test_buddy_messages<D: DbImpl>(db: &Database<D>) {
+    let account = db.create_account("whisper", "test").await.unwrap();
+    for (slot, uid) in [801, 802].into_iter().enumerate() {
+        db.init_player(account.id, &make_player(uid, slot)).await.unwrap();
+    }
+    for token in ["first", "first", "second"] {
+        assert!(db.queue_buddy_message(802, 801, "Привет!", token).await.unwrap());
+    }
+    assert!(db.buddy_messages(801).await.unwrap().is_empty());
+    let inbox = db.buddy_messages(802).await.unwrap();
+    assert_eq!(inbox.len(), 2);
+    assert_eq!(inbox[0].text, "Привет!");
+    assert_eq!(inbox[0].sender, 801);
+    assert!(inbox[0].id < inbox[1].id);
+    db.acknowledge_buddy_message(801, inbox[0].id).await.unwrap();
+    assert_eq!(db.buddy_messages(802).await.unwrap(), inbox);
+    db.acknowledge_buddy_message(802, inbox[0].id).await.unwrap();
+    db.acknowledge_buddy_message(802, inbox[0].id).await.unwrap();
+    assert_eq!(db.buddy_messages(802).await.unwrap(), inbox[1..]);
+    db.delete_player(801).await.unwrap();
+    assert!(db.buddy_messages(802).await.unwrap().is_empty());
 }
 
 pub async fn test_email_round_trip<D: DbImpl>(db: &Database<D>) {

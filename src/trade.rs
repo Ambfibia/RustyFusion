@@ -399,6 +399,7 @@ mod tests {
         assert!(trade.add_item_checked(1, 1, 0, 1, u16::MAX).is_err());
         assert_eq!(trade.remove_item(1, 0).unwrap(), (0, 0));
     }
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn agreed_trade_survives_atomic_database_save_and_reload() {
         use crate::database::{open_test_sqlite, DbImpl};

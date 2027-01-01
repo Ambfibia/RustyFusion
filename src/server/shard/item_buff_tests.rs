@@ -55,6 +55,25 @@ fn wildcard_gumballs_keep_linked_skill_id_duration_and_complete_broadcast() {
 }
 
 #[test]
+fn converted_nano_uses_the_new_gumball_flavor() {
+    let (mut state, clients, mut owner, _) = fixture();
+    let player = state.get_player_mut(1).unwrap();
+    player.unlock_nano(1).unwrap().tune(Some(1));
+    player.change_nano(0, Some(1)).unwrap();
+    player.activate_nano(0).unwrap();
+    let set = |id| Some(Item::new(ItemType::General, id));
+    player.set_item(ItemLocation::Inven, 1, set(ID_NANO_CONVERTER)).unwrap();
+    player.convert_nano(1, 1, CombatStyle::Adaptium).unwrap();
+    player.set_item(ItemLocation::Inven, 0, set(120)).unwrap();
+    assert!(item_use(request(), &ClientMap::new(1, &clients), &mut state).is_err());
+    let player = state.get_player_mut(1).unwrap();
+    assert_eq!(*player.get_item(ItemLocation::Inven, 0).unwrap(), set(120));
+    player.set_item(ItemLocation::Inven, 0, set(119)).unwrap();
+    item_use(request(), &ClientMap::new(1, &clients), &mut state).unwrap();
+    take(&mut owner, P_FE2CL_REP_PC_ITEM_USE_SUCC);
+}
+
+#[test]
 fn wrong_gumball_flavor_does_not_consume_or_start_cooldown() {
     let (mut state, clients, mut owner, _observer) = fixture();
     let p = state.get_player_mut(1).unwrap(); p.unlock_nano(1).unwrap(); p.change_nano(0, Some(1)).unwrap();

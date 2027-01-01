@@ -32,12 +32,12 @@ pub fn monitor_init(addr: SocketAddr) {
 }
 
 pub fn monitor_queue(event: MonitorEvent) {
-    // for ease of use, it's okay to call this function if the monitor is not initialized
+    // Shards can send monitor events even when the login server has monitoring disabled.
     if let Some(feed) = FEED.get() {
         if feed.send(event).is_err() {
             log(Severity::Warning, "Failed to queue monitor event");
         }
-    } else {
+    } else if crate::config::config_get().login.monitor_enabled.get() {
         log(
             Severity::Warning,
             "Monitor event queued but monitor not initialized",

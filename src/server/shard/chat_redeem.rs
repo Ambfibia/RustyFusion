@@ -6,7 +6,61 @@ use crate::{
     item::Item,
     tabledata::tdata_get,
 };
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, time::{Duration, SystemTime}};
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Codes {
+    Map(std::collections::BTreeMap<String, String>),
+    Lines(Vec<String>),
+}
+
+fn configured_reward(json: &[u8], code: &str) -> Result<Option<Item>, String> {
+    let codes: Codes = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    let pairs = match codes {
+        Codes::Map(entries) => entries.into_iter().collect::<Vec<_>>(),
+        Codes::Lines(lines) => lines.iter().map(|line| {
+            let (key, command) = line.split_once(':').ok_or("Expected code:command")?;
+            Ok::<_, String>((key.to_owned(), command.to_owned()))
+        }).collect::<Result<_, _>>()?,
+    };
+    let mut matching = pairs.iter().filter(|(key, _)| key.trim().eq_ignore_ascii_case(code));
+    let Some((_, command)) = matching.next() else { return Ok(None) };
+    if matching.next().is_some() { return Err("Duplicate code".into()); }
+    // Parse the configured reward only. Never dispatch player input as a GM command.
+    let words: Vec<_> = command.split_whitespace().collect();
+    let ["/item", ty, id, count, rest @ ..] = words.as_slice() else {
+        return Err("Expected /item <type> <id> <count> [seconds]".into());
+    };
+    let ty = ty.parse::<i16>().ok().filter(|v| (0..=10).contains(v) && *v != 8)
+        .ok_or("Invalid inventory item type")?;
+    let id = id.parse::<i16>().ok().filter(|v| *v > 0).ok_or("Invalid item ID")?;
+    let mut item = Item::new(ty.try_into().map_err(|_| "Unknown item type")?, id);
+    let limit = item.get_stats().map_err(|_| "Unknown item")?.max_stack_size.max(1);
+    item.quantity = count.parse().ok().filter(|v| (1..=limit).contains(v)).ok_or("Invalid stack size")?;
+    let seconds = match rest {
+        [] => 0,
+        [value] => value.parse::<u32>().map_err(|_| "Invalid item duration")?,
+        _ => return Err("Excess item arguments".into()),
+    };
+    if seconds > 0 {
+        let expiry = SystemTime::now() + Duration::from_secs(seconds.into());
+        let epoch_seconds = expiry.duration_since(SystemTime::UNIX_EPOCH).map_err(|_| "Invalid item time")?;
+        if epoch_seconds.as_secs() > i32::MAX as u64 {
+            return Err("Expiration exceeds the 0104 item time range".into());
+        }
+        item.set_expiry_time(expiry);
+    }
+    Ok(Some(item))
+}
+
+fn code_reward(code: &str) -> Result<Option<Item>, String> {
+    match std::fs::read("codes.json") {
+        Ok(bytes) => configured_reward(&bytes, code),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
 
 pub(super) fn cmd_redeem<'a>(
     tokens: Vec<&'a str>,
@@ -25,8 +79,16 @@ pub(super) fn cmd_redeem<'a>(
             return send_system_message(client, "/redeem: Code too long");
         }
         let code = raw.to_ascii_lowercase();
-        let Some(rewards) = tdata_get().code_rewards(&code)? else {
-            return send_system_message(client, "/redeem: Unknown code");
+        let rewards = match code_reward(&code) {
+            Ok(Some(item)) => vec![item],
+            Ok(None) => match tdata_get().code_rewards(&code)? {
+                Some(items) => items,
+                None => return send_system_message(client, "/redeem: Unknown code"),
+            },
+            Err(error) => {
+                log(Severity::Warning, &format!("codes.json: {error}"));
+                return send_system_message(client, "/redeem: Invalid reward configuration");
+            }
         };
         let player = state.get_player_mut(client.get_player_id()?)?;
         redeem_rewards(db_get(), client, player, &code, rewards).await
@@ -119,6 +181,20 @@ mod tests {
         enums::ItemType,
         net::{ClientMessage, ClientMetadata, FFClient},
     };
+
+    #[test]
+    fn configured_items_are_validated_without_dispatching_commands() {
+        test_suite::ensure_init();
+        let vehicle = configured_reward(br#"{"FFCone":"/item 10 13 1"}"#, "ffcone").unwrap().unwrap();
+        assert_eq!((vehicle.ty, vehicle.id, vehicle.quantity), (ItemType::Vehicle, 13, 1));
+        assert_eq!(configured_reward(br#"["ffcone:/item 10 13 1"]"#, "ffcone").unwrap(), Some(vehicle));
+        assert_eq!(configured_reward(b"{}", "missing").unwrap(), None);
+        for invalid in ["/perms . 1", "/item 10 0 1", "/item 10 13 2", "/item 10 13 0",
+                        "/item 10 13 1 1 extra", "/item 10 13 1 4294967295"] {
+            let json = serde_json::json!({"k":invalid}).to_string();
+            assert!(configured_reward(json.as_bytes(), "k").is_err());
+        }
+    }
 
     fn messages(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMessage>) -> Vec<Packet> {
         std::iter::from_fn(|| match rx.try_recv().ok()? {

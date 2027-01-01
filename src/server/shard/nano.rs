@@ -96,6 +96,42 @@ pub fn nano_preset(pkt: Packet, client: &FFClient, state: &mut ShardServerState)
     })
 }
 
+pub fn nano_convert(pkt: Packet, client: &FFClient, state: &mut ShardServerState) -> FFResult<()> {
+    (|| {
+        if pkt.read_bytes().len() != 4 + size_of::<NanoConvertRequest>() {
+            return Err(FFError::build(Severity::Warning, "Malformed Nano conversion".into()));
+        }
+        let request = pkt.get::<NanoConvertRequest>()?;
+        let pc_id = client.get_player_id()?;
+        let player = state.get_player_mut(pc_id)?;
+        let remaining = player.convert_nano(
+            request.inventory_slot as usize,
+            request.nano_id,
+            CombatStyle::try_from(request.style)?,
+        )?;
+        client.send_packet(
+            P_FE2CL_REP_NANO_CONVERT_SUCC,
+            &NanoConvertReply {
+                inventory_slot: request.inventory_slot,
+                remaining: remaining.into_proto(),
+                nano_id: request.nano_id,
+                style: request.style,
+            },
+        );
+        let update = active_nano_update(player, false);
+        state.entity_map.for_each_around(EntityID::Player(pc_id), |peer| {
+            peer.send_packet(P_FE2CL_NANO_ACTIVE, &update);
+        });
+        Ok(())
+    })()
+    .catch_fail(|| {
+        client.send_packet(
+            P_FE2CL_REP_NANO_CONVERT_FAIL,
+            &sP_FE2CL_REP_PC_ITEM_USE_FAIL { iErrorCode: 1 },
+        );
+    })
+}
+
 pub fn nano_equip(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) -> FFResult<()> {
     let client = clients.get_sender();
     let pc_id = client.get_player_id()?;
@@ -177,6 +213,15 @@ pub fn nano_unequip(
     Ok(())
 }
 
+fn active_nano_update(player: &Player, buff_applied: bool) -> sP_FE2CL_NANO_ACTIVE {
+    sP_FE2CL_NANO_ACTIVE {
+        iPC_ID: player.get_player_id(),
+        Nano: player.get_active_nano().map(|n| n.presentation_entry()).unwrap_or_default(),
+        iConditionBitFlag: player.get_condition_bit_flag(),
+        eCSTB___Add: buff_applied as i32,
+    }
+}
+
 pub fn nano_active(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) -> FFResult<()> {
     let client = clients.get_sender();
     let pc_id = client.get_player_id()?;
@@ -198,12 +243,7 @@ pub fn nano_active(pkt: Packet, clients: &ClientMap, state: &mut ShardServerStat
         eCSTB___Add: buff_applied as i32,
     };
 
-    let bcast = sP_FE2CL_NANO_ACTIVE {
-        iPC_ID: pc_id,
-        Nano: player.get_active_nano().into_proto(),
-        iConditionBitFlag: player.get_condition_bit_flag(),
-        eCSTB___Add: buff_applied as i32,
-    };
+    let bcast = active_nano_update(player, buff_applied);
 
     state
         .entity_map
@@ -347,7 +387,7 @@ pub fn nano_tune(pkt: Packet, client: &FFClient, state: &mut ShardServerState) -
         let mut quantity_left = tuning.req_item_quantity;
 
         let mut player_working = player.clone();
-        if !free {
+        if !free && player.perms as u32 > CN_ACCOUNT_LEVEL__DEVELOPER {
             for (i, slot_num) in pkt.aiNeedItemSlotNum.iter().enumerate() {
                 if quantity_left == 0 {
                     break;

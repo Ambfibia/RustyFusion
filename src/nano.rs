@@ -14,6 +14,7 @@ use crate::{
 pub struct Nano {
     id: i16,
     pub selected_skill: Option<i16>,
+    pub(crate) style_override: Option<CombatStyle>,
     stamina: i16,
     last_regen: Option<Instant>,
     last_wear: Option<Instant>,
@@ -25,6 +26,7 @@ impl Nano {
         Self {
             id,
             selected_skill: None,
+            style_override: None,
             stamina: NANO_STAMINA_MAX,
             last_regen: None,
             last_wear: None,
@@ -58,6 +60,20 @@ impl Nano {
 
     pub fn get_stats(&self) -> FFResult<&NanoStats> {
         tdata_get().get_nano_stats(self.id)
+    }
+
+    pub fn style(&self) -> FFResult<CombatStyle> {
+        Ok(self.style_override.unwrap_or(self.get_stats()?.style))
+    }
+
+    /// Only the Nano book and world appearance encode an override. Combat and party
+    /// updates keep the plain 0104 stamina value (0..150).
+    pub fn presentation_entry(&self) -> sNano {
+        let mut entry: sNano = Some(self).into_proto();
+        if let Some(style) = self.style_override {
+            entry.iStamina |= (style as i16 + 1) << 8;
+        }
+        entry
     }
 
     pub fn get_skill(&self) -> Option<&'static Skill> {
@@ -129,6 +145,7 @@ impl FromProto<sNano> for Option<Nano> {
         let nano = Nano {
             id: value.iID,
             selected_skill: skill,
+            style_override: None,
             stamina: value.iStamina,
             last_regen: None,
             last_wear: None,

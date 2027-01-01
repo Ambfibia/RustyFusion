@@ -1,4 +1,5 @@
 use crate::{
+    database::{db_get, DbImpl},
     defines::*,
     entity::{Entity, EntityID},
     error::*,
@@ -17,7 +18,7 @@ use crate::{
 const CUSTOM_COMMAND_PREFIX: char = '/';
 const CUSTOM_COMMAND_PREFIXES: [char; 2] = [CUSTOM_COMMAND_PREFIX, '!'];
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 pub(super) fn registered_command_help_for_test() -> Vec<String> {
     commands::registered_help_for_test()
 }
@@ -282,199 +283,140 @@ pub fn send_group_menuchat_message(
     Ok(())
 }
 
-pub fn send_buddy_freechat_message(
+pub async fn send_buddy_message(
     pkt: Packet,
-    clients: &ClientMap,
-    state: &mut ShardServerState,
+    clients: &ClientMap<'_>,
+    shard: &tokio::sync::Mutex<ShardServerState>,
+    db: &impl DbImpl,
 ) -> FFResult<()> {
-    let client = clients.get_sender();
-    let pkt: &sP_CL2FE_REQ_SEND_BUDDY_FREECHAT_MESSAGE = pkt.get()?;
-
-    let pc_id = client.get_player_id()?;
-    let player = state.get_player(pc_id)?;
-
-    let buddy_uid = pkt.iBuddyPCUID;
-
-    if !player.is_buddies_with(buddy_uid) {
-        return Err(FFError::build(
-            Severity::Warning,
-            format!(
-                "{} tried to send freechat to non-buddy UID {}",
-                player, buddy_uid
-            ),
-        ));
-    }
-
-    if is_blocked_either_way(pc_id, buddy_uid, state) {
-        return Err(FFError::build(
-            Severity::Info,
-            format!(
-                "{} tried to send freechat to blocked UID {}",
-                pc_id, buddy_uid
-            ),
-        ));
-    }
-
-    let msg = helpers::process_freechat_message(util::parse_utf16(&pkt.szFreeChat)?);
-    let reencoded_msg = util::encode_utf16(&msg).unwrap();
-
-    let response_pkt = sP_FE2CL_REP_SEND_BUDDY_FREECHAT_MESSAGE_SUCC {
-        iFromPCUID: player.get_uid(),
-        iToPCUID: pkt.iBuddyPCUID,
-        szFreeChat: reencoded_msg,
-        iEmoteCode: pkt.iEmoteCode,
+    let menu = pkt.id() == P_CL2FE_REQ_SEND_BUDDY_MENUCHAT_MESSAGE;
+    let (to, msg, emote) = if menu {
+        let req = pkt.get::<sP_CL2FE_REQ_SEND_BUDDY_MENUCHAT_MESSAGE>()?;
+        let text = util::parse_utf16(&req.szFreeChat)?;
+        if !helpers::validate_menuchat_message(&text) {
+            return Err(FFError::build(Severity::Warning, "Invalid buddy menu chat".into()));
+        }
+        (req.iBuddyPCUID, text, req.iEmoteCode)
+    } else {
+        let req = pkt.get::<sP_CL2FE_REQ_SEND_BUDDY_FREECHAT_MESSAGE>()?;
+        (req.iBuddyPCUID, helpers::process_freechat_message(util::parse_utf16(&req.szFreeChat)?), req.iEmoteCode)
     };
-
-    if let Some(buddy) = state.get_player_by_uid(buddy_uid) {
-        log(
-            Severity::Info,
-            &format!("{} (to {}): \"{}\"", player, buddy, msg),
+    let client = clients.get_sender();
+    let pc_id = client.get_player_id()?;
+    let state = shard.lock().await;
+    let player = state.get_player(pc_id)?;
+    let from = player.get_uid();
+    let text = util::encode_utf16(&msg)?;
+    // Free and menu chat have the same 0104 reply layout.
+    let response = Packet::new(
+        if menu { P_FE2CL_REP_SEND_BUDDY_MENUCHAT_MESSAGE_SUCC } else { P_FE2CL_REP_SEND_BUDDY_FREECHAT_MESSAGE_SUCC },
+        &sP_FE2CL_REP_SEND_BUDDY_FREECHAT_MESSAGE_SUCC {
+            iFromPCUID: from, iToPCUID: to, szFreeChat: text, iEmoteCode: emote,
+        },
+    )?;
+    let reject = || {
+        client.send_packet(
+            if menu { P_FE2CL_REP_SEND_BUDDY_MENUCHAT_MESSAGE_FAIL } else { P_FE2CL_REP_SEND_BUDDY_FREECHAT_MESSAGE_FAIL },
+            &sP_FE2CL_REP_SEND_BUDDY_FREECHAT_MESSAGE_FAIL {
+                iErrorCode: 1, iToPCUID: to, szFreeChat: text, iEmoteCode: emote,
+            },
         );
-
-        if let Some(login_server) = clients.get_login_server() {
-            let chat_event = ffmonitor::ChatEvent {
-                kind: ffmonitor::ChatKind::BuddyChat,
-                from: player.to_string(),
-                to: Some(buddy.to_string()),
-                message: msg,
-            };
-            let monitor_pkt = monitor_event_to_packet(ffmonitor::Event::Chat(chat_event)).unwrap();
-            login_server.send_packet(P_FE2LS_UPDATE_MONITOR, &monitor_pkt);
-        } else {
-            log(
-                Severity::Warning,
-                "No login server to send monitor chat event",
-            );
-        }
-
-        if let Some(buddy_client) = buddy.get_client() {
-            buddy_client.send_packet(P_FE2CL_REP_SEND_BUDDY_FREECHAT_MESSAGE_SUCC, &response_pkt);
-        }
-
-        clients
-            .get_sender()
-            .send_packet(P_FE2CL_REP_SEND_BUDDY_FREECHAT_MESSAGE_SUCC, &response_pkt);
-
+    };
+    if msg.trim().is_empty() || to == from || !player.is_buddies_with(to) || is_blocked_either_way(pc_id, to, &state) {
+        reject();
         return Ok(());
     }
 
-    if let Some(login_server) = clients.get_login_server() {
-        let cross_shard_pkt = sP_FE2LS_REQ_SEND_BUDDY_FREECHAT {
-            iFromPCUID: player.get_uid(),
-            iToPCUID: pkt.iBuddyPCUID,
-            szFreeChat: reencoded_msg,
-            iEmoteCode: pkt.iEmoteCode,
-        };
-
-        login_server.send_packet(P_FE2LS_REQ_SEND_BUDDY_FREECHAT, &cross_shard_pkt);
-    } else {
-        return Err(FFError::build(
-            Severity::Warning,
-            "No login server found to forward buddy freechat message".to_string(),
-        ));
+    if let Some(buddy) = state.get_player_by_uid(to).filter(|p| p.buddy_list_synced) {
+        if let Some(receiver) = buddy.get_client() {
+            if let Some(login) = clients.get_login_server() {
+                let event = ffmonitor::ChatEvent {
+                    kind: if menu { ffmonitor::ChatKind::BuddyMenuChat } else { ffmonitor::ChatKind::BuddyChat },
+                    from: player.to_string(),
+                    to: Some(buddy.to_string()),
+                    message: msg,
+                };
+                let record = monitor_event_to_packet(ffmonitor::Event::Chat(event))?;
+                login.send_packet(P_FE2LS_UPDATE_MONITOR, &record);
+            }
+            receiver.send_payload(response.clone());
+            client.send_payload(response);
+            return Ok(());
+        }
     }
 
+    // The login server's list of active players is a periodic snapshot. Persist
+    // first so a disconnect during cross-shard forwarding cannot lose the tell.
+    drop(state);
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let queued = db.queue_buddy_message(to, from, &msg, &request_id).await;
+    if client.get_player_id().ok() == Some(pc_id) {
+        if matches!(queued, Ok(true)) {
+            client.send_payload(response);
+        } else {
+            reject();
+        }
+    }
+    if queued? {
+        let local = shard.lock().await.get_player_by_uid(to).is_some();
+        if local {
+            deliver_buddy_messages(to, shard, db).await?;
+        } else if let Some(login) = clients.get_login_server() {
+            login.send_packet(P_FE2LS_BUDDY_INBOX, &BuddyInbox { recipient: to });
+        }
+    }
     Ok(())
 }
 
-pub fn send_buddy_menuchat_message(
-    pkt: Packet,
-    clients: &ClientMap,
-    state: &mut ShardServerState,
+pub async fn deliver_buddy_messages(
+    recipient: i64,
+    shard: &tokio::sync::Mutex<ShardServerState>,
+    db: &impl DbImpl,
 ) -> FFResult<()> {
-    let client = clients.get_sender();
-    let pkt: &sP_CL2FE_REQ_SEND_BUDDY_MENUCHAT_MESSAGE = pkt.get()?;
-
-    let pc_id = client.get_player_id()?;
-    let player = state.get_player(pc_id)?;
-
-    let buddy_uid = pkt.iBuddyPCUID;
-
-    if !player.is_buddies_with(buddy_uid) {
-        return Err(FFError::build(
-            Severity::Warning,
-            format!(
-                "{} tried to send menuchat to non-buddy UID {}",
-                player, buddy_uid
-            ),
-        ));
-    }
-
-    if is_blocked_either_way(pc_id, buddy_uid, state) {
-        return Err(FFError::build(
-            Severity::Info,
-            format!(
-                "{} tried to send menuchat to blocked UID {}",
-                pc_id, buddy_uid
-            ),
-        ));
-    }
-
-    let msg = util::parse_utf16(&pkt.szFreeChat)?;
-    if !helpers::validate_menuchat_message(&msg) {
-        return Err(FFError::build(
-            Severity::Warning,
-            format!("Invalid menuchat message\n\t{}: '{}'", player, msg),
-        ));
-    }
-
-    let response_pkt = sP_FE2CL_REP_SEND_BUDDY_MENUCHAT_MESSAGE_SUCC {
-        iFromPCUID: player.get_uid(),
-        iToPCUID: pkt.iBuddyPCUID,
-        szFreeChat: pkt.szFreeChat,
-        iEmoteCode: pkt.iEmoteCode,
-    };
-
-    if let Some(buddy) = state.get_player_by_uid(buddy_uid) {
-        log(
-            Severity::Info,
-            &format!("{} (to {}): '{}'", player, buddy, msg),
-        );
-
-        if let Some(login_server) = clients.get_login_server() {
-            let chat_event = ffmonitor::ChatEvent {
-                kind: ffmonitor::ChatKind::BuddyMenuChat,
-                from: player.to_string(),
-                to: Some(buddy.to_string()),
-                message: msg,
-            };
-            let monitor_pkt = monitor_event_to_packet(ffmonitor::Event::Chat(chat_event)).unwrap();
-            login_server.send_packet(P_FE2LS_UPDATE_MONITOR, &monitor_pkt);
-        } else {
-            log(
-                Severity::Warning,
-                "No login server to send monitor chat event",
-            );
-        }
-
-        if let Some(buddy_client) = buddy.get_client() {
-            buddy_client.send_packet(P_FE2CL_REP_SEND_BUDDY_MENUCHAT_MESSAGE_SUCC, &response_pkt);
-        }
-
-        clients
-            .get_sender()
-            .send_packet(P_FE2CL_REP_SEND_BUDDY_MENUCHAT_MESSAGE_SUCC, &response_pkt);
-
+    let messages = db.buddy_messages(recipient).await?;
+    if messages.is_empty() {
         return Ok(());
     }
-
-    if let Some(login_server) = clients.get_login_server() {
-        let cross_shard_pkt = sP_FE2LS_REQ_SEND_BUDDY_MENUCHAT {
-            iFromPCUID: player.get_uid(),
-            iToPCUID: pkt.iBuddyPCUID,
-            szFreeChat: pkt.szFreeChat,
-            iEmoteCode: pkt.iEmoteCode,
-        };
-
-        login_server.send_packet(P_FE2LS_REQ_SEND_BUDDY_MENUCHAT, &cross_shard_pkt);
-    } else {
-        return Err(FFError::build(
-            Severity::Warning,
-            "No login server found to forward buddy menuchat message".to_string(),
-        ));
+    let state = shard.lock().await;
+    let Some(player) = state.get_player_by_uid(recipient).filter(|p| p.buddy_list_synced) else {
+        return Ok(());
+    };
+    let Some(client) = player.get_client() else {
+        return Ok(());
+    };
+    let mut discarded = Vec::new();
+    for message in messages {
+        if !player.is_buddies_with(message.sender) || player.has_blocked(message.sender) {
+            discarded.push(message.id);
+            continue;
+        }
+        client.send_packet(P_FE2CL_BUDDY_MESSAGE, &BuddyMessageDelivery {
+            id: message.id,
+            sender: message.sender,
+            recipient,
+            text: util::encode_utf16(&message.text)?,
+        });
     }
-
+    drop(state);
+    for id in discarded {
+        db.acknowledge_buddy_message(recipient, id).await?;
+    }
     Ok(())
+}
+
+pub async fn acknowledge_buddy_message(
+    pkt: Packet,
+    clients: &ClientMap<'_>,
+    shard: &tokio::sync::Mutex<ShardServerState>,
+    db: &impl DbImpl,
+) -> FFResult<()> {
+    let id = pkt.get::<BuddyMessageAck>()?.id;
+    if pkt.read_bytes().len() != 4 + size_of::<BuddyMessageAck>() || id <= 0 {
+        return Err(FFError::build(Severity::Warning, "Invalid buddy message receipt".into()));
+    }
+    let pc_id = clients.get_sender().get_player_id()?;
+    let recipient = shard.lock().await.get_player(pc_id)?.get_uid();
+    db.acknowledge_buddy_message(recipient, id).await
 }
 
 pub fn pc_avatar_emotes_chat(
@@ -532,7 +474,6 @@ mod commands {
 
     use crate::{
         chunk::TickMode,
-        database::{db_get, DbImpl as _},
         entity::Combatant,
         enums::CombatantTeam,
         scripting::scripting_get,
@@ -555,7 +496,8 @@ mod commands {
 
     fn init_commands() -> HashMap<&'static str, Command> {
         #[rustfmt::skip]
-        let commands: [(&'static str, &'static str, CommandHandler); 22] = [
+        let commands: [(&'static str, &'static str, CommandHandler); 23] = [
+            ("timescale", "Set game minutes per real second", cmd_timescale),
             ("about", "Show information about the server", cmd_about),
             ("level", "Change your character's level", cmd_level),
             ("levelx", "Change your character's level", cmd_level), // for Academy
@@ -594,7 +536,7 @@ mod commands {
             .collect()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "sqlite"))]
     pub(super) fn registered_help_for_test() -> Vec<String> {
         let mut entries: Vec<_> = init_commands().into_iter()
             .map(|(name, command)| format!("{}{}: {}", CUSTOM_COMMAND_PREFIX, name, command.description))
@@ -654,6 +596,32 @@ mod commands {
 
     // OpenFusion registers /level, /levelx and /whois for accountLevel <= 50.
     const NO_ACCESS: &str = "You don't have access to that command!";
+
+    fn cmd_timescale<'a>(
+        tokens: Vec<&'a str>,
+        clients: &'a ClientMap<'a>,
+        state: &'a mut ShardServerState,
+    ) -> Pin<Box<dyn Future<Output = FFResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = clients.get_sender();
+            if state.get_player(client.get_player_id()?)?.perms as u32 > CN_ACCOUNT_LEVEL__DEVELOPER {
+                return send_system_message(client, NO_ACCESS);
+            }
+            let rate = tokens.get(1).and_then(|v| v.replace(',', ".").parse::<f32>().ok());
+            let Some(minutes_per_second) = rate.filter(|v| tokens.len() == 2 && v.is_finite() && *v >= 0.0) else {
+                return send_system_message(client, "Usage: /timescale <minutes per second, >= 0>");
+            };
+            let now = std::time::Instant::now();
+            state.entity_map.set_world_rate(now, minutes_per_second);
+            let elapsed_ms = state.entity_map.world_time_ms(now);
+            for id in state.entity_map.get_player_ids() {
+                if let Some(peer) = state.get_player(id)?.get_client() {
+                    peer.send_packet(P_FE2CL_WORLD_RATE, &WorldRate { elapsed_ms, minutes_per_second });
+                }
+            }
+            send_system_message(client, &format!("World time: {minutes_per_second} min/s"))
+        })
+    }
 
     fn cmd_level<'a>(
         tokens: Vec<&'a str>,

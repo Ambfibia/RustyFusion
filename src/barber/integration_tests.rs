@@ -3,7 +3,6 @@ use std::collections::HashMap;
 
 use crate::{
     chunk::{ChunkCoords, InstanceID, TickMode},
-    database::{open_test_sqlite, DbImpl},
     entity::{Entity, Player, NPC},
     enums::ItemType,
     item::Item,
@@ -370,8 +369,11 @@ fn invalid_value_funds_room_and_distance_preserve_the_entire_state() {
     assert!(drain(&mut observer).is_empty());
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn confirmed_style_money_and_clothes_survive_reload() {
+    use crate::database::{open_test_sqlite, DbImpl};
+
     let (mut state, clients, mut owner, _observer) = fixture();
     let db_path = format!("target/t14/barber-{}.db", uuid::Uuid::new_v4());
     std::fs::create_dir_all("target/t14").unwrap();

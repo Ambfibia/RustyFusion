@@ -95,8 +95,8 @@ async fn main() -> FFResult<()> {
         }
     } else {
         log(
-            Severity::Warning,
-            "No GeoIP database configured. Geo-based shard routing disabled.",
+            Severity::Info,
+            "Geo-based shard routing is disabled by configuration.",
         );
     }
 

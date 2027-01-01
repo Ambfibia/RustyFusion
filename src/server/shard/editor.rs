@@ -17,6 +17,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+mod routes;
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
@@ -37,6 +38,8 @@ struct Placement {
     angle: i32,
     revision: u32,
     deleted: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    route: String,
 }
 impl Placement {
     fn pos(&self) -> Position {
@@ -115,10 +118,39 @@ impl MissionEdit {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct NpcDialogue {
+    ty: i32,
+    airborne: bool,
+    en: String,
+    ru: String,
+}
+
+impl NpcDialogue {
+    fn validate(&self) -> FFResult<()> {
+        let npc = tdata_get().get_npc_stats(self.ty)?;
+        if npc.team != crate::enums::CombatantTeam::Friendly {
+            return Err(invalid("Expected a friendly NPC"));
+        }
+        for line in [&self.en, &self.ru] {
+            if line.contains('\0') || line.chars().count() > 240 {
+                return Err(invalid("NPC dialogue too long or invalid"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 struct Changes {
     placements: BTreeMap<String, Placement>,
     missions: BTreeMap<String, MissionEdit>,
+    #[serde(default)]
+    dialogues: BTreeMap<i32, NpcDialogue>,
+    #[serde(default)]
+    routes: BTreeMap<String, routes::Route>,
+    #[serde(default)]
+    route_names: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -144,6 +176,8 @@ struct Request {
     count: i32,
     edit: MissionEdit,
     mission: i32,
+    dialogue: NpcDialogue,
+    route: routes::Route,
 }
 fn invalid(reason: &str) -> FFError {
     FFError::build(Severity::Warning, reason.to_owned())
@@ -216,9 +250,14 @@ impl WorldEditor {
             },
         );
     }
-    pub(crate) fn sync_missions(&self, client: &FFClient) -> FFResult<()> {
+    pub(crate) fn sync_edits(&self, client: &FFClient) -> FFResult<()> {
         for edit in self.changes.missions.values() {
             client.send_payload(encode(P_FE2CL_MISSION_EDIT, edit)?);
+        }
+        for edit in self.changes.dialogues.values() {
+            if edit.validate().is_ok() {
+                client.send_payload(encode(P_FE2CL_NPC_DIALOGUE_EDIT, edit)?);
+            }
         }
         Ok(())
     }
@@ -273,7 +312,9 @@ fn restore_from(state: &mut ShardServerState, path: PathBuf) {
             return;
         }
     };
-    for row in changes.placements.values() {
+    let placements = changes.placements.values().cloned().collect::<Vec<_>>();
+    state.entity_map.editor.changes = changes;
+    for row in &placements {
         if !(0..MAP_SIZE).contains(&row.x)
             || !(0..MAP_SIZE).contains(&row.y)
             || !(-1_000_000..=1_000_000).contains(&row.z)
@@ -290,7 +331,6 @@ fn restore_from(state: &mut ShardServerState, path: PathBuf) {
         }
     }
     let editor = &mut state.entity_map.editor;
-    editor.changes = changes;
     editor.file = Some(path);
 }
 
@@ -341,6 +381,9 @@ fn spawn(
             // A summon must not follow the route of its source placement.
             npc.path = None;
             npc.authored_path = None;
+            if !row.route.is_empty() && npc.tight_follow.is_none() {
+                routes::attach(&mut npc, row, &map.editor.changes)?;
+            }
             npc.summoned = temporary;
             let (ai, tick) = ai::make_for_npc(&npc, temporary);
             npc.ai = ai;
@@ -371,6 +414,11 @@ fn spawn(
 fn apply(state: &mut ShardServerState, row: &Placement, broadcast: bool) -> FFResult<()> {
     for channel in 1..=config_get().shard.num_channels.get() {
         let key = (channel, row.key.clone());
+        let route = if row.deleted || row.route.is_empty() {
+            None
+        } else {
+            Some(routes::assigned_path(row, &state.entity_map.editor.changes)?)
+        };
         let Some(mut slot) = state.entity_map.editor.live.remove(&key) else {
             if row.key.starts_with("new:") {
                 if !row.deleted {
@@ -400,7 +448,9 @@ fn apply(state: &mut ShardServerState, row: &Placement, broadcast: bool) -> FFRe
                     npc.spawn_position = npc.spawn_position + offset;
                     npc.set_position(npc.spawn_position);
                     npc.set_rotation(row.angle);
-                    if let Some(path) = npc.authored_path.as_mut() {
+                    if let Some(path) = &route {
+                        npc.authored_path = Some(path.clone());
+                    } else if let Some(path) = npc.authored_path.as_mut() {
                         path.translate(offset);
                     }
                     npc.path = npc.authored_path.clone();
@@ -413,6 +463,9 @@ fn apply(state: &mut ShardServerState, row: &Placement, broadcast: bool) -> FFRe
                 }
                 _ => unreachable!(),
             };
+            if route.is_some() {
+                state.entity_map.set_tick(id, TickMode::Always)?;
+            }
             state.entity_map.update(id, Some(chunk), broadcast);
         }
         if !row.deleted {
@@ -567,20 +620,31 @@ fn execute(
     if player.perms > CN_ACCOUNT_LEVEL__DEVELOPER as i16 {
         return Err(invalid("Access denied"));
     }
+    if matches!(req.action.as_str(), "routes" | "saveRoute" | "renameRoute" | "playRoute") {
+        return routes::execute(req, client, state);
+    }
     if req.action == "start" {
         return Ok((result, restart(state, client, pc, req.mission)?));
     }
-    if req.action == "mission" {
-        req.edit.validate()?;
-        let packet = encode(P_FE2CL_MISSION_EDIT, &req.edit)?;
+    if matches!(req.action.as_str(), "mission" | "dialogue") {
         let mut next = state.entity_map.editor.changes.clone();
-        let owner = if req.edit.field == "title" {
-            -tdata_get().get_task_definition(req.edit.task)?.mission_id
+        let packet = if req.action == "dialogue" {
+            req.dialogue.validate()?;
+            let packet = encode(P_FE2CL_NPC_DIALOGUE_EDIT, &req.dialogue)?;
+            next.dialogues.insert(req.dialogue.ty, req.dialogue);
+            packet
         } else {
-            req.edit.task
+            req.edit.validate()?;
+            let packet = encode(P_FE2CL_MISSION_EDIT, &req.edit)?;
+            let owner = if req.edit.field == "title" {
+                -tdata_get().get_task_definition(req.edit.task)?.mission_id
+            } else {
+                req.edit.task
+            };
+            next.missions
+                .insert(format!("{}:{}", owner, req.edit.field), req.edit);
+            packet
         };
-        next.missions
-            .insert(format!("{}:{}", owner, req.edit.field), req.edit);
         state.entity_map.editor.save(next)?;
         for id in state.entity_map.get_player_ids() {
             if let Some(client) = state.get_player(id)?.get_client() {
@@ -678,7 +742,7 @@ fn execute(
                 changes.push(slot.row.clone());
             }
         }
-        "move" | "moveWaypoint" | "delete" | "goto" => {
+        "move" | "moveWaypoint" | "delete" | "goto" | "assignRoute" => {
             let slot = editor
                 .live
                 .get(&(channel, std::mem::take(&mut req.row.key)))
@@ -722,7 +786,16 @@ fn execute(
                 if slot.temporary {
                     return Err(invalid("Make this summon permanent before editing"));
                 }
-                row.set_pos(req.row.pos(), req.row.angle);
+                if req.action == "assignRoute" {
+                    if row.kind != 0 {
+                        return Err(invalid("Expected an individual NPC"));
+                    }
+                    let path = routes::resolve(&editor.changes, &req.route.key, row.map)?;
+                    row.set_pos(path.get_points()[0].pos, row.angle);
+                    row.route = req.route.key;
+                } else {
+                    row.set_pos(req.row.pos(), req.row.angle);
+                }
                 if !(0..MAP_SIZE).contains(&row.x)
                     || !(0..MAP_SIZE).contains(&row.y)
                     || !(-1_000_000..=1_000_000).contains(&row.z)
@@ -737,6 +810,9 @@ fn execute(
     }
     let mut next = state.entity_map.editor.changes.clone();
     for row in &changes {
+        if !row.deleted && !row.route.is_empty() {
+            routes::assigned_path(row, &next)?;
+        }
         if row.deleted && row.key.starts_with("new:") {
             next.placements.remove(&row.key);
         } else {
@@ -824,6 +900,11 @@ mod tests {
             "goto",
             "mission",
             "start",
+            "routes",
+            "saveRoute",
+            "renameRoute",
+            "playRoute",
+            "assignRoute",
         ] {
             let pkt = encode(P_CL2FE_WORLD_EDIT, &json!({"action":action,"id":43})).unwrap();
             handle(pkt, client, &mut state).unwrap();
@@ -843,6 +924,91 @@ mod tests {
         )
         .is_err());
         assert_eq!(state.entity_map.get_npc_ids().count(), 0);
+    }
+
+    #[test]
+    fn named_routes_persist_play_and_drive_only_the_selected_npc() {
+        let (mut state, clients, mut rx) = fixture();
+        let client = &clients[&1];
+        let file = IsolatedFile::new();
+        restore_from(&mut state, file.0.clone());
+        let pos = Position::new(390034, 371673, -5956);
+        state.get_player_mut(1).unwrap().set_position(pos);
+        let send =
+            |state: &mut ShardServerState, v| execute(request(v), client, state).map(|r| r.0);
+        let first = Position::new(pos.x + 250, pos.y, pos.z);
+        let points = json!([first, pos]);
+        for route in [
+            json!({"name":"  ", "points":points}),
+            json!({"name":"Test", "points":[first]}),
+            json!({"name":"Test", "points":[first, first]}),
+            json!({"name":"Test", "points":[first, Position::new(-1, 0, 0)]}),
+            json!({"name":"Test", "points":points, "map":42}),
+        ] {
+            assert!(send(&mut state, json!({"action":"saveRoute", "route":route})).is_err());
+        }
+        let key = send(&mut state, json!({"action":"saveRoute","route":{
+            "name":"Тест","points":points,"fast":true,"cycle":true
+        }})).unwrap()[0]["key"].clone();
+        send(&mut state, json!({"action":"renameRoute","route":{"key":"npc:0","name":"Работа"}})).unwrap();
+        send(&mut state, json!({"action":"add", "count":1, "row":{"ty":3470,"x":pos.x,"y":pos.y,"z":pos.z}})).unwrap();
+        let row = send(&mut state, json!({"action":"nearby"})).unwrap()[0].clone();
+        let assignment = json!({"action":"assignRoute","row":row,"route":{"key":key}});
+        send(&mut state, assignment.clone()).unwrap();
+        assert!(send(&mut state, assignment).is_err());
+        let (mut restored, _, _) = fixture();
+        restore_from(&mut restored, file.0.clone());
+        let rows = send(&mut restored, json!({"action":"routes"})).unwrap();
+        assert!(rows.iter().any(|r| r["name"] == "Работа" && r["key"] == "npc:0"));
+        assert!(rows.iter().any(|r| r["name"] == "Тест" && r["key"] == key));
+        let id = restored.entity_map.get_npc_ids().next().unwrap();
+        let npc = restored.get_npc(id).unwrap();
+        assert_eq!(npc.spawn_position, first);
+        let mut path = npc.path.clone().unwrap();
+        assert!(path.run && path.is_cyclic());
+        assert_eq!(path.get_speed(), 800);
+        path.advance();
+        assert_eq!(path.get_target_pos(), pos);
+        path.advance();
+        assert_eq!(path.get_target_pos(), first);
+        let rows = send(&mut state, json!({"action":"playRoute","route":{"key":key}})).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["speed"], 800);
+        assert_eq!(state.get_player(1).unwrap().get_position(), first);
+        let mut goto = false;
+        while let Ok(ClientMessage::SendPacket(packet)) = rx.try_recv() {
+            if packet.id() == P_FE2CL_REP_PC_GOTO_SUCC {
+                let position = packet.get::<crate::net::packet::sP_FE2CL_REP_PC_GOTO_SUCC>().unwrap();
+                let x = position.iX;
+                assert_eq!(x, first.x);
+                goto = true;
+            }
+        }
+        assert!(goto);
+
+        let npc_id = state.entity_map.get_npc_ids().next().unwrap();
+        for fast in [true, false] {
+            if !fast {
+                let slow = send(&mut state, json!({"action":"saveRoute","route":{
+                    "name":"Шаг","points":points
+                }})).unwrap()[0]["key"].clone();
+                let row = send(&mut state, json!({"action":"nearby"})).unwrap()[0].clone();
+                send(&mut state, json!({
+                    "action":"assignRoute","row":row,"route":{"key":slow}
+                })).unwrap();
+            }
+            assert!(state.entity_map.get_tickable_ids().any(|id| id == EntityID::NPC(npc_id)));
+            let mut path = state.get_npc(npc_id).unwrap().path.clone().unwrap();
+            path.advance();
+            NPC::tick_movement_along_path(npc_id, &mut path, &mut state);
+            let mut style = None;
+            while let Ok(ClientMessage::SendPacket(packet)) = rx.try_recv() {
+                if packet.id() == P_FE2CL_NPC_MOVE {
+                    style = Some(packet.get::<crate::net::packet::sP_FE2CL_NPC_MOVE>().unwrap().iMoveStyle);
+                }
+            }
+            assert_eq!(style, Some(i16::from(fast)));
+        }
     }
 
     #[test]
@@ -928,6 +1094,33 @@ mod tests {
                 .placements
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn dialogue_edits_are_type_scoped_persistent_and_visible_on_login() {
+        let (mut state, clients, mut rx) = fixture();
+        let file = IsolatedFile::new();
+        restore_from(&mut state, file.0.clone());
+        let client = &clients[&1];
+        let edit = json!({"ty":719, "en":" ", "ru":"Слезай!", "airborne":true});
+        let msg = json!({"action":"dialogue","dialogue":edit});
+        execute(request(msg.clone()), client, &mut state).unwrap();
+        let (mut restored, _, _) = fixture();
+        restore_from(&mut restored, file.0.clone());
+        restored.entity_map.editor.sync_edits(client).unwrap();
+        for _ in 0..2 {
+            let ClientMessage::SendPacket(update) = rx.try_recv().unwrap() else { panic!() };
+            assert_eq!(update.id(), P_FE2CL_NPC_DIALOGUE_EDIT);
+            let value: Value = serde_json::from_slice(&update.read_bytes()[4..]).unwrap();
+            assert_eq!(value, edit);
+        }
+        let mut bad = msg.clone();
+        bad["dialogue"]["ty"] = json!(59);
+        assert!(execute(request(bad), client, &mut state).is_err());
+        let mut oversized = msg;
+        oversized["dialogue"]["ru"] = json!("ж".repeat(241));
+        assert!(execute(request(oversized), client, &mut state).is_err());
+        assert_eq!(state.entity_map.editor.changes.dialogues.len(), 1);
     }
 
     #[test]

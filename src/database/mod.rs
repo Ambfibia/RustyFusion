@@ -48,6 +48,13 @@ type Int = i32;
 type BigInt = i64;
 type Bytes = Vec<u8>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuddyMessage {
+    pub id: i64,
+    pub sender: i64,
+    pub text: String,
+}
+
 static SQL_CACHE: LazyLock<RwLock<HashMap<String, &'static str>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
@@ -291,6 +298,9 @@ define_db_api! {
     load_players(&self, acc_id: BigInt) -> Vec<Player>;
     has_other_past_player(&self, acc_id: BigInt, pc_uid: BigInt) -> bool;
     delete_player(&self, pc_uid: BigInt) -> ();
+    queue_buddy_message(&self, recipient: BigInt, sender: BigInt, text: &str, request_id: &str) -> bool;
+    buddy_messages(&self, recipient: BigInt) -> Vec<BuddyMessage>;
+    acknowledge_buddy_message(&self, recipient: BigInt, id: BigInt) -> ();
     //
     get_unread_email_count(&self, pc_uid: BigInt) -> Int;
     load_emails(&self, pc_uid: BigInt, page_num: Int) -> Vec<Email>;

@@ -142,6 +142,18 @@ A stock build 104 client will not get past the handshake.
 
 Items that are ***highlighted*** are in planning or WIP. Items marked with `+` are either new and not present in OpenFusion or enhanced from OpenFusion (bug fixes not included). Some items have dependencies in other categories, so the list won't get completed in order.
 
+## Reward codes
+
+Put `codes.json` in the shard's working directory. For example, with
+`{"ffcone":"/item 10 13 1"}` a player can use `/redeem ffcone` once per
+character. A list such as `["ffcone:/item 10 13 1"]` also works. The shard
+reads the file on each redemption. Codes are ASCII case insensitive.
+
+The reward must be `/item type id count [seconds]` with a valid inventory
+item and stack size. Omit the duration for a permanent item. The shard
+stores both the claim and the inventory change in one transaction. Other
+commands are rejected. Codes absent from this file still use tabledata.
+
 ## Developing
 The pinned toolchain is Rust 1.98.1;
 development builds use optimization level 1 with line-table debug information,

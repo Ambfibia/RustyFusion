@@ -44,6 +44,16 @@ pub fn handle_packet<'a>(
             P_FE2LS_REP_PC_LOCATION_SUCC => shard::pc_location_succ(pkt, clients, state),
             P_FE2LS_REP_PC_LOCATION_FAIL => shard::pc_location_fail(pkt, key, clients, state),
             P_FE2LS_REQ_GET_BUDDY_STATE => shard::get_buddy_state(pkt, key, clients, state),
+            P_FE2LS_BUDDY_INBOX => {
+                client.get_shard_id()?;
+                let inbox = pkt.get::<BuddyInbox>()?;
+                if let Some(shard_id) = state.get_player_shard(inbox.recipient) {
+                    if let Some(target) = clients.values().find(|c| c.get_shard_id().is_ok_and(|id| id == shard_id)) {
+                        target.send_packet(P_LS2FE_BUDDY_INBOX, inbox);
+                    }
+                }
+                Ok(())
+            }
             P_FE2LS_DISCONNECTING => shard::handle_disconnecting(key, clients, state),
             P_FE2LS_REQ_LIVE_CHECK => shard::shard_live_check(client),
             P_FE2LS_REQ_SEND_BUDDY_FREECHAT => shard::buddy_freechat(pkt, clients, state),
@@ -106,7 +116,8 @@ pub fn handle_disconnect(
                 &format!("Login session ended for account #{}", account_id),
             );
         }
-        ClientType::Unknown => {}
+        // A rejected duplicate login owns no session. The original client may still be online.
+        ClientType::Unknown | ClientType::UnauthedClient { .. } => {}
         other => {
             log(
                 Severity::Warning,

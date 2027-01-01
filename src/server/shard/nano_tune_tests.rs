@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     chunk::{EntityMap, TickMode},
     defines::*,
-    entity::{Combatant, Player},
+    entity::{Combatant, Entity, Player, NPC},
     enums::*,
     item::Item,
     net::{
@@ -200,9 +200,30 @@ fn numbuh_two_fills_the_first_gap_without_replacing_an_active_or_duplicate_nano(
     }
 }
 
+fn add_station(state: &mut ShardServerState) {
+    let player = state.get_player(1).unwrap();
+    let station = NPC::new(900001, TYPE_NANO_MACHINE, player.get_position(), 0, player.instance_id).unwrap();
+    state.entity_map.track(Box::new(station), TickMode::Always);
+}
+
+#[test]
+fn administrator_retunes_without_chips_or_matter() {
+    let (mut state, client, mut rx) = fixture(CN_ACCOUNT_LEVEL__DEVELOPER as i16);
+    add_station(&mut state);
+    nano_tune(tune(NANO, TUNE_ACTIVE, [-1; 10]), &client, &mut state).unwrap();
+    replies(&mut rx);
+    nano_tune(tune(NANO, TUNE_PASSIVE, [-1; 10]), &client, &mut state).unwrap();
+    let reply = replies(&mut rx).pop().unwrap();
+    let succ = reply.get::<sP_FE2CL_REP_NANO_TUNE_SUCC>().unwrap();
+    assert_eq!({ succ.aiItemSlotNum }, [-1; 10]);
+    assert_eq!({ succ.iPC_FusionMatter }, 0);
+    assert_eq!(skill(&state), Some(4));
+}
+
 #[test]
 fn paid_retune_charges_growth_fm_and_items() {
-    let (mut state, client, mut rx) = fixture(30);
+    let (mut state, client, mut rx) = fixture(CN_ACCOUNT_LEVEL__USER as i16);
+    add_station(&mut state);
     tuned_and_funded(&mut state, &client, &mut rx, 7, 6);
 
     nano_tune(tune(NANO, TUNE_PASSIVE, PAY_SLOTS), &client, &mut state).unwrap();
@@ -229,7 +250,8 @@ fn failed_retune_keeps_skill_fm_and_items() {
         (0, 5, ItemType::Chest),    // right ID, wrong item table
     ];
     for (extra_fm, items, ty) in cases {
-        let (mut state, client, mut rx) = fixture(30);
+        let (mut state, client, mut rx) = fixture(CN_ACCOUNT_LEVEL__USER as i16);
+        add_station(&mut state);
         let fm = tuned_and_funded(&mut state, &client, &mut rx, extra_fm, items);
         if ty != ItemType::General {
             let player = state.get_player_mut(1).unwrap();
@@ -257,7 +279,8 @@ fn failed_retune_keeps_skill_fm_and_items() {
 
 #[test]
 fn foreign_locked_unknown_and_repeated_requests_change_nothing() {
-    let (mut state, client, mut rx) = fixture(30);
+    let (mut state, client, mut rx) = fixture(CN_ACCOUNT_LEVEL__USER as i16);
+    add_station(&mut state);
     let fm = tuned_and_funded(&mut state, &client, &mut rx, 0, 10);
     let requests = [
         tune(NANO, 1, PAY_SLOTS),            // Buttercup's tune
