@@ -1,0 +1,87 @@
+name: Sync developer branches
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.repository_owner == 'Ambfibia' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: sync-developer-branches
+      cancel-in-progress: false
+    steps:
+      - name: Merge main into dev/* without checking out contributor code
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import quote
+          from urllib.request import Request, urlopen
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          api = f"https://api.github.com/repos/{repo}"
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "Content-Type": "application/json",
+              "X-GitHub-Api-Version": "2026-03-10",
+          }
+
+          def get(path):
+              with urlopen(Request(api + path, headers=headers), timeout=30) as response:
+                  return json.load(response)
+
+          def sync(branch, source):
+              # GitHub merges into the current branch tip, never force-updates it.
+              payload = json.dumps({"base": branch, "head": source}).encode()
+              request = Request(api + "/merges", data=payload, headers=headers)
+              try:
+                  with urlopen(request, timeout=30) as response:
+                      if response.status == 201:
+                          return True, "Updated"
+                      if response.status == 204:
+                          return True, "Already up to date"
+                      return False, f"Unexpected HTTP {response.status}"
+              except HTTPError as error:
+                  if error.code == 409:
+                      return False, "Merge conflict. Branch unchanged. Owner review needed."
+                  return False, f"HTTP {error.code}. Check branch and permissions."
+              except (URLError, OSError) as error:
+                  return False, f"{type(error).__name__}. Check the branch and rerun."
+
+          # A queued run or a manual retry may refer to an older push.
+          source = get("/branches/main")["commit"]["sha"]
+          branches = set()
+          page = 1
+          while True:
+              batch = get(f"/branches?per_page=100&page={page}")
+              branches.update(item["name"] for item in batch if item["name"].startswith("dev/"))
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          failures = 0
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print(f"## Sync from main at {source[:12]}", file=summary)
+              if not branches:
+                  print("No dev/* branches to update.", file=summary)
+              for branch in sorted(branches):
+                  ok, result = sync(branch, source)
+                  label = quote(branch, safe="/")
+                  print(f"- [{label}](https://github.com/{repo}/tree/{label}) - {result}", file=summary)
+                  if not ok:
+                      failures += 1
+                      print(f"::error::{label} - {result}")
+
+          if failures:
+              raise SystemExit(f"{failures} developer branch(es) need attention.")
