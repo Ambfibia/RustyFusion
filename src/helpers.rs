@@ -435,6 +435,7 @@ pub fn on_mob_defeated(
         let radar = Player::claim_radar_reward(state, pc_id, npc_id);
         let player = state.get_player_mut(pc_id)?;
         give_defeat_rewards(player, defeated_type, radar, rng);
+        crate::server::shard::editor::achievements::record(state, pc_id, defeated_type, true);
     }
 
     let defeater = state.get_combatant(defeater_id)?;
@@ -452,6 +453,7 @@ pub fn on_mob_defeated(
                     let radar = Player::claim_radar_reward(state, member_pc_id, npc_id);
                     let player = state.get_player_mut(member_pc_id)?;
                     give_defeat_rewards(player, defeated_type, radar, rng);
+                    crate::server::shard::editor::achievements::record(state, member_pc_id, defeated_type, true);
                 }
             }
         }

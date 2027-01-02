@@ -238,6 +238,9 @@ pub async fn pc_enter(
     // ...and the contents afterwards, while the client is loading
     let player = state.get_player(pc_id)?;
     send_nano_book(clients.get_sender(), player, false);
+    if player.travel_vouchers.active() != 0 {
+        player.send_travel_vouchers(client, -1, None);
+    }
     let elapsed_ms = state.entity_map.world_time_ms(Instant::now());
     client.send_packet(
         P_FE2CL_WORLD_TIME,
@@ -361,6 +364,7 @@ pub fn pc_loading_complete(
         player.time_travel = None;
     }
     state.entity_map.editor.sync_edits(client)?;
+    super::editor::achievements::sync(state, pc_id, client)?;
 
     // map info sync
     if map_num != ID_OVERWORLD {

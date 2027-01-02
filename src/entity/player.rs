@@ -37,7 +37,10 @@ use crate::{
 use uuid::Uuid;
 #[path = "player/inventory_actions.rs"]
 mod inventory_actions;
+mod vouchers;
+pub(crate) use vouchers::TravelService;
 mod radar;
+mod finders;
 #[cfg(test)]
 #[path = "player/mission_tests.rs"]
 mod mission_tests;
@@ -671,6 +674,7 @@ pub struct Player {
     rotation: i32,
     buffs: BuffContainer,
     radar: radar::Radar,
+    finders: finders::Finders,
     pub instance_id: InstanceID,
     pub style: Option<PlayerStyle>,
     pub flags: PlayerFlags,
@@ -700,6 +704,8 @@ pub struct Player {
     pub last_npc_type_sync: Option<Instant>,
     pub barber_session: Option<crate::barber::BarberSession>,
     pub skyway_ride: Option<SkywayRideState>,
+    pub(crate) travel_vouchers: vouchers::TravelVouchers,
+    pub(crate) achievements: crate::server::shard::editor::achievements::Progress,
     pub trade_id: Option<Uuid>,
     pub trade_offered_to: Option<i32>,
     pub group_id: Option<Uuid>,
@@ -807,6 +813,7 @@ impl Player {
             self.clear_recall_point();
             self.clear_projectiles();
             self.clear_radar_target();
+            self.clear_finders_site();
         }
         self.instance_id = instance_id;
     }
@@ -848,7 +855,7 @@ impl Player {
             equipped[index] = Some(id);
         }
 
-        let remaining = self.consume_nano_item(inventory_slot, ID_NANO_SUMMONER)?;
+        let remaining = self.consume_general_item(inventory_slot, ID_NANO_SUMMONER)?;
         // Remove the previous Nano's passive effect while its original slot is still intact.
         if self
             .get_active_nano_slot()
@@ -860,7 +867,7 @@ impl Player {
         Ok(remaining)
     }
 
-    fn consume_nano_item(&mut self, inventory_slot: usize, item_id: i16) -> FFResult<Option<Item>> {
+    fn consume_general_item(&mut self, inventory_slot: usize, item_id: i16) -> FFResult<Option<Item>> {
         let slot = self.get_item_mut(ItemLocation::Inven, inventory_slot)?;
         // The wire reply only admits a plain stack without an expiry or appearance.
         let mut expected = Item::new(ItemType::General, item_id);
@@ -868,7 +875,7 @@ impl Player {
         if *slot != Some(expected)
             || !(1..=expected.get_stats()?.max_stack_size).contains(&expected.quantity)
         {
-            return Err(FFError::build(Severity::Warning, "Invalid Nano item stack".into()));
+            return Err(FFError::build(Severity::Warning, "Invalid general item stack".into()));
         }
         Item::split_items(slot, 1);
         Ok(*slot)
@@ -885,7 +892,7 @@ impl Player {
         if self.is_dead() || i32::from(nano.get_id()) != nano_id || nano.style()? == style {
             return Err(invalid());
         }
-        let remaining = self.consume_nano_item(inventory_slot, ID_NANO_CONVERTER)?;
+        let remaining = self.consume_general_item(inventory_slot, ID_NANO_CONVERTER)?;
         // Keep the summoned instance, including its tune, passive and cooldown.
         self.get_active_nano_mut().unwrap().style_override = Some(style);
         Ok(remaining)
@@ -1917,6 +1924,7 @@ impl Player {
     }
 
     pub fn set_pre_warp(&mut self) {
+        self.clear_finders_site();
         // we only save pre-warp when we're not in an instance
         if self.instance_id.instance_num.is_none() {
             self.pre_warp_data = PreWarpData {
@@ -2072,6 +2080,7 @@ impl Player {
             player.skyway_ride = None;
             player.set_taros(player.get_taros().saturating_sub(fare));
             player.set_position(final_pos);
+            player.complete_trip(TravelService::Skyway);
             helpers::broadcast_monkey(pc_id, RideType::None, state);
             return;
         }
@@ -2379,6 +2388,7 @@ impl Player {
         let player_eid = EntityID::Player(pc_id);
         if state.get_player(pc_id).unwrap().is_dead() {
             state.get_player_mut(pc_id).unwrap().clear_radar_target();
+            Self::tick_finders(state, pc_id, Instant::now());
             return;
         }
 
@@ -2424,6 +2434,7 @@ impl Player {
         }
 
         Self::tick_radar(state, pc_id, Instant::now());
+        Self::tick_finders(state, pc_id, Instant::now());
         if !transmit {
             return;
         }
@@ -2593,7 +2604,13 @@ impl Combatant for Player {
     }
 
     fn remove_buff(&mut self, buff_id: BuffID, buff_type: Option<BuffType>) -> bool {
-        self.buffs.remove_buff(buff_id, buff_type)
+        // A Nano can be dismissed and resummoned between two shard ticks.
+        let finding = buff_id == BuffID::MiniMapTreasure && self.sees_white_eggs();
+        let removed = self.buffs.remove_buff(buff_id, buff_type);
+        if finding && !self.sees_white_eggs() {
+            self.cool_down_finders(Instant::now());
+        }
+        removed
     }
 
     fn reset(&mut self) {

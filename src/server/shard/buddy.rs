@@ -408,17 +408,29 @@ pub fn pc_buddy_warp(
     }
     let Some(buddy) = state.get_player_by_uid(buddy_uid) else {
         // Another shard cannot share an instance or handle a local GOTO.
-        return reject("not on this shard", BuddyWarpErr::CantWarpToLocation);
+        return reject("not on this shard", BuddyWarpErr::Unavailable);
     };
+    if buddy.has_blocked(player.get_uid()) || !buddy.is_buddies_with(player.get_uid()) {
+        return reject("not mutual buddies", BuddyWarpErr::Unavailable);
+    }
     let from = player.get_instance_id();
     let to = buddy.get_instance_id();
     let public_world = from.map_num == ID_OVERWORLD && to.map_num == ID_OVERWORLD
         && from.instance_num.is_none() && to.instance_num.is_none();
-    if (!public_world && from != to)
-        || player.get_payzone_flag() != buddy.get_payzone_flag()
-        || buddy.has_blocked(player.get_uid())
-        || !buddy.is_buddies_with(player.get_uid())
-        || buddy.get_skyway_ride().is_some() || player.get_skyway_ride().is_some()
+    if !public_world && from != to {
+        return reject("different instance", BuddyWarpErr::DifferentInstance);
+    }
+    // Both eras share map 0. An admin GOTO can change the physical era without
+    // advancing the time machine quest. Match RetrobutionMapLayout.Zone in cm.
+    let in_future = |pos: crate::Position| {
+        (563_200..768_000).contains(&pos.x) && (0..256_000).contains(&pos.y)
+    };
+    if player.get_payzone_flag() != buddy.get_payzone_flag()
+        || public_world && in_future(player.get_position()) != in_future(buddy.get_position())
+    {
+        return reject("different timeline", BuddyWarpErr::DifferentTimeline);
+    }
+    if buddy.get_skyway_ride().is_some() || player.get_skyway_ride().is_some()
         || state.ongoing_races.contains_key(&pc_id)
     {
         return reject("incompatible destination", BuddyWarpErr::CantWarpToLocation);
@@ -760,9 +772,10 @@ mod buddy_tests {
     }
 
     fn request() -> Packet {
-        Packet::new(P_CL2FE_REQ_PC_BUDDY_WARP, &sP_CL2FE_REQ_PC_BUDDY_WARP {
-            iBuddyPCUID: 22, iSlotNum: 0,
-        }).unwrap()
+        // ProtocolSocial.Slot writes the UID, one slot byte and three padding bytes.
+        let mut payload = [0; 12];
+        payload[..8].copy_from_slice(&22_i64.to_le_bytes());
+        Packet::from_payload(P_CL2FE_REQ_PC_BUDDY_WARP, &payload).unwrap()
     }
 
     fn replies(rx: &mut UnboundedReceiver<ClientMessage>) -> Vec<Packet> {
@@ -829,6 +842,30 @@ mod buddy_tests {
     }
 
     #[test]
+    fn buddy_warp_rejects_both_physical_era_crossings_even_with_equal_progress() {
+        let (mut state, connections, mut rx) = fixture(InstanceID::default());
+        let clients = ClientMap::new(1, &connections);
+        let past = Position::new(482400, 435900, -17997);
+        let future = Position::new(632032, 187177, -5500);
+        for (start, end) in [(past, future), (future, past)] {
+            state.get_player_mut(1).unwrap().set_position(start);
+            state.get_player_mut(2).unwrap().set_position(end);
+            assert!(pc_buddy_warp(request(), &clients, &mut state).is_err());
+            let packets = replies(&mut rx);
+            assert_eq!(packets.len(), 1);
+            assert_eq!(packets[0].id(), P_FE2CL_REP_PC_BUDDY_WARP_FAIL);
+            let error = packets[0].get::<sP_FE2CL_REP_PC_BUDDY_WARP_FAIL>().unwrap().iErrorCode;
+            assert_eq!(error, BuddyWarpErr::DifferentTimeline as i32);
+            let player = state.get_player(1).unwrap();
+            assert_eq!(player.get_position(), start);
+            assert!(!player.is_warp_on_cooldown());
+        }
+        state.get_player_mut(2).unwrap().set_position(Position::new(687410, 126260, -5263));
+        pc_buddy_warp(request(), &clients, &mut state).unwrap();
+        assert_eq!(replies(&mut rx)[1].id(), P_FE2CL_REP_PC_GOTO_SUCC);
+    }
+
+    #[test]
     fn buddy_warp_respects_timeline_and_instance_without_retiring_a_race() {
         let origin = InstanceID { map_num: 75, instance_num: Some(7), ..Default::default() };
         let (mut state, connections, mut rx) = fixture(origin);
@@ -846,7 +883,10 @@ mod buddy_tests {
         ] {
             state.get_player_mut(2).unwrap().set_instance_id(destination);
             assert!(pc_buddy_warp(request(), &clients, &mut state).is_err());
-            assert_eq!(replies(&mut rx)[0].id(), P_FE2CL_REP_PC_BUDDY_WARP_FAIL);
+            let packets = replies(&mut rx);
+            assert_eq!(packets[0].id(), P_FE2CL_REP_PC_BUDDY_WARP_FAIL);
+            let error = packets[0].get::<sP_FE2CL_REP_PC_BUDDY_WARP_FAIL>().unwrap().iErrorCode;
+            assert_eq!(error, BuddyWarpErr::DifferentInstance as i32);
         }
         state.get_player_mut(2).unwrap().set_instance_id(origin);
         for past in [true, false] {

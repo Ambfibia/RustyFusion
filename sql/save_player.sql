@@ -21,5 +21,7 @@ SET
     skywaylocationflag = $20,
     firstuseflag = $21,
     quests = $22,
-    mentorcount = $23
+    mentorcount = $23,
+    travelvouchers = $24,
+    achievements = $25
 WHERE playerid = $1;

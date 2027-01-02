@@ -85,13 +85,19 @@ def repair(root):
         (40002, 670, 0, 10), (40003, 671, 5, 9),
         (40004, 677, 0, 17), (40005, 678, 8, 16),
         (40006, 1048, 0, 37), (40007, 1049, 18, 36),
-        (40008, 3123, 0, 277), (40009, 3128, 130, 272),
+        (40009, 3128, 130, 272),
         (40010, 693, 0, 306), (40011, 1587, 142, 305),
         (40012, 1588, 0, 308), (40013, 1593, 143, 307),
         (40014, 1597, 0, 310), (40015, 1598, 144, 309),
         (40017, 3289, 136, 291),
     ):
         at_warp(*row)
+    # Warp 277 drops the player 90 cm above the square. Schnitzel stands on
+    # the terrain at the same XY, independently of the player's landing height.
+    landing = warps[277]
+    if '40008' in npcs:
+        change(npcs['40008'], 'iZ', landing['m_iToZ'], -5690)
+    add_placement(npcs, 40008, 3123, 0, landing['m_iToX'], landing['m_iToY'], -5690)
     # Existing Bunker/Fuse exit actors retain original NPC identities and XYZ.
     for key, donor, map_id in ((40016, '2832', 4), (40018, '2874', 152), (40019, '2903', 152)):
         a = npcs[donor]

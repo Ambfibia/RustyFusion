@@ -4,7 +4,7 @@ use rand::random;
 
 use crate::{
     defines::*,
-    entity::{Combatant, Entity, EntityID, Player},
+    entity::{Combatant, Entity, EntityID, Player, TravelService},
     enums::*,
     error::*,
     helpers,
@@ -895,6 +895,12 @@ pub fn item_use(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) 
 
         if player.is_dead() || player.trade_id.is_some() {
             return Err(FFError::build(Severity::Warning, "Item use is unavailable".into()));
+        }
+        if let Some(service) = TravelService::for_voucher(item.id) {
+            if nano_slot != 0 {
+                return Err(FFError::build(Severity::Warning, "Unexpected voucher target".into()));
+            }
+            return state.get_player_mut(pc_id)?.activate_voucher(client, slot_num, service);
         }
         match item.get_stats()?.general_kind {
             Some(3) => use_gumball(pc_id, slot_num, nano_slot, item.id, clients, state),

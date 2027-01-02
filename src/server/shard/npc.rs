@@ -45,6 +45,9 @@ pub fn npc_interaction(
                 pc_id, npc_id
             ),
         );
+    } else {
+        let ty = npc.ty;
+        super::editor::achievements::record(state, pc_id, ty, false);
     }
 
     if pkt.bFlag!=0{native_speech(client,state,npc_id,0)?;}

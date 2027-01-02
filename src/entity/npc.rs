@@ -232,7 +232,9 @@ impl NPC {
             | (i32::from(!self.interactable || scenery) << 2)
             // Same-instance escorts may also be non-interactive. Distinguish them
             // from projections that cannot block movement or be targeted at all.
-            | (i32::from(scenery) << 3);
+            | (i32::from(scenery) << 3)
+            // Temporary placements inherit their summoner's altitude, even in mid-jump.
+            | (i32::from(self.summoned && !scenery) << 4);
         client.send_packet(P_FE2CL_NPC_EDITOR_SETTINGS, &crate::net::packet::NpcEditorSettings {
             id: self.id, flags, scale: self.scale,
         });

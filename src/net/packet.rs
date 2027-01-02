@@ -406,6 +406,7 @@ pub enum PacketID {
     P_CL2FE_REQ_NANO_PRESET = 0x130000b1,
     P_CL2FE_REQ_NANO_CONVERT = 0x130000b2,
     P_CL2FE_PLAYER_POSE = 0x130000b3,
+    P_CL2FE_FINDERS_FLOOR = 0x130000b4,
     P_CL2FE_BUDDY_MESSAGE_ACK = 0x130000c0,
     P_CL2FE_REQ_PC_BARBER_OPEN = 0x130000a5,
     P_CL2FE_REQ_PC_BARBER_CONFIRM = 0x130000a6,
@@ -732,14 +733,17 @@ pub enum PacketID {
     P_FE2CL_MISSION_EDIT = 0x31000151,
     P_FE2CL_WORLD_TIME = 0x31000152,
     P_FE2CL_RADAR_TARGET = 0x31000153,
+    P_FE2CL_FINDERS_SITE = 0x31000176,
     P_FE2CL_REP_NANO_PRESET_SUCC = 0x31000154,
     P_FE2CL_REP_NANO_PRESET_FAIL = 0x31000155,
     P_FE2CL_REP_NANO_CONVERT_SUCC = 0x31000156,
     P_FE2CL_REP_NANO_CONVERT_FAIL = 0x31000157,
     P_FE2CL_NPC_DIALOGUE_EDIT = 0x31000158,
     P_FE2CL_BUDDY_MESSAGE = 0x31000170,
+    P_FE2CL_TRAVEL_VOUCHERS = 0x31000175,
     P_FE2CL_WORLD_RATE = 0x31000159,
     P_FE2CL_PLAYER_POSE = 0x3100015a,
+    P_FE2CL_ACHIEVEMENT = 0x3100015b,
     P_FE2CL_NPC_MAP_INVALIDATE = 0x31000141,
     P_FE2CL_MISSION_PAGE = 0x31000148,
     P_FE2CL_REP_PRESENT_NPC_TYPES = 0x31000137, // 822083895
@@ -1362,6 +1366,15 @@ pub struct WorldRate {
 }
 impl FFPacket for WorldRate {}
 
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct TravelVoucherUpdate {
+    pub active: i32,
+    pub slot: i32,
+    pub remaining: sItemBase,
+}
+impl FFPacket for TravelVoucherUpdate {}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct PlayerPose {
@@ -1395,6 +1408,16 @@ pub struct sP_FE2CL_RADAR_TARGET {
     pub iZ: i32,
 }
 impl FFPacket for sP_FE2CL_RADAR_TARGET {}
+
+/// The server chooses a collision sample. Unity may only refine its floor
+/// elevation or report a blocked site (i32::MIN).
+#[repr(C, packed(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct FindersFloor {
+    pub id: i32,
+    pub z: i32,
+}
+impl FFPacket for FindersFloor {}
 
 #[repr(C, packed(4))]
 #[derive(Debug, Copy, Clone)]

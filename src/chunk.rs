@@ -139,11 +139,32 @@ pub struct EntityMap {
 }
 
 impl EntityMap {
-    /// Real milliseconds since in-game midnight, shared by every channel and instance.
+    /// 0104 phase since in-game midnight, shared by every channel and instance.
     pub(crate) fn world_time_ms(&self, now: Instant) -> i32 {
-        let elapsed = now.duration_since(self.world_started).as_millis() as f64;
-        let speed = self.world_rate.map_or(1.0, |rate| f64::from(rate) * 5.0);
-        ((f64::from(self.world_phase) + elapsed * speed) % 7_200_000.0) as i32
+        const UNITS_PER_MINUTE: u128 = 5_000;
+        const UNITS_PER_DAY: u128 = 24 * 60 * UNITS_PER_MINUTE;
+        const DAY_START: u128 = 6 * 60;
+        const NIGHT_START: u128 = 22 * 60;
+        const DAY_MS_PER_MINUTE: u128 = 250;
+        const NIGHT_MS_PER_MINUTE: u128 = 7_500;
+        const DAY_MS: u128 = (NIGHT_START - DAY_START) * DAY_MS_PER_MINUTE;
+        const CYCLE_MS: u128 = DAY_MS + (24 * 60 - NIGHT_START + DAY_START) * NIGHT_MS_PER_MINUTE;
+
+        let elapsed = now.duration_since(self.world_started).as_millis();
+        if let Some(rate) = self.world_rate {
+            let speed = f64::from(rate) * UNITS_PER_MINUTE as f64 / 1000.0;
+            return ((f64::from(self.world_phase) + elapsed as f64 * speed) % UNITS_PER_DAY as f64) as i32;
+        }
+
+        // The shard starts at noon. Count from 06:00 so the night spans midnight uninterrupted.
+        let cycle_ms = (elapsed + (12 * 60 - DAY_START) * DAY_MS_PER_MINUTE) % CYCLE_MS;
+        let phase = if cycle_ms < DAY_MS {
+            DAY_START * UNITS_PER_MINUTE + cycle_ms * UNITS_PER_MINUTE / DAY_MS_PER_MINUTE
+        } else {
+            NIGHT_START * UNITS_PER_MINUTE
+                + (cycle_ms - DAY_MS) * UNITS_PER_MINUTE / NIGHT_MS_PER_MINUTE
+        };
+        (phase % UNITS_PER_DAY) as i32
     }
 
     pub(crate) fn set_world_rate(&mut self, now: Instant, rate: f32) {
@@ -349,9 +370,10 @@ impl EntityMap {
         id as i32
     }
 
+    /// Only for transient actors, including copies in private instances.
     pub fn gen_next_npc_id(&mut self) -> i32 {
         let id = self.next_npc_id;
-        if id == u32::MAX {
+        if id > i32::MAX as u32 {
             panic_log("Ran out of NPC IDs");
         }
         self.next_npc_id += 1;
@@ -917,7 +939,7 @@ impl Default for EntityMap {
         Self {
             editor: Default::default(),
             world_started: Instant::now(),
-            world_phase: 3_600_000,
+            world_phase: 0,
             world_rate: None,
             registry: HashMap::new(),
             tickable: HashSet::new(),
@@ -926,7 +948,7 @@ impl Default for EntityMap {
             instances_to_cleanup: HashSet::new(),
             entities_to_cleanup: HashSet::new(),
             next_pc_id: 1,
-            next_npc_id: 1,
+            next_npc_id: crate::entity::npc_id::FIRST_TRANSIENT,
             next_slider_id: 1,
             next_egg_id: 1,
         }
@@ -1449,23 +1471,29 @@ mod tests {
         let mut world = EntityMap::default();
         let at = world.world_started + std::time::Duration::from_secs(5);
         world.set_world_rate(at, 2.5);
-        assert_eq!(world.world_time_ms(at), 3_605_000);
+        assert_eq!(world.world_time_ms(at), 3_700_000);
         let later = at + std::time::Duration::from_secs(2);
         world.set_world_rate(later, 0.0);
-        assert_eq!(world.world_time_ms(later + std::time::Duration::from_secs(8)), 3_630_000);
+        assert_eq!(world.world_time_ms(later + std::time::Duration::from_secs(8)), 3_725_000);
     }
 
     #[test]
-    fn world_time_starts_at_noon_and_wraps_at_midnight() {
+    fn world_time_switches_at_22_and_6_and_wraps_at_midnight() {
         let world = EntityMap::default();
         let time = |ms| world.world_time_ms(world.world_started + std::time::Duration::from_millis(ms));
         assert_eq!(time(0), 3_600_000);
-        assert_eq!(time(4_999) / 5_000, 720);
-        assert_eq!(time(5_000) / 5_000, 721);
-        assert_eq!(time(3_599_999) / 5_000, 1439);
-        assert_eq!(time(3_600_000), 0);
-        assert_eq!(time(7_200_000), 3_600_000);
-        assert_eq!(time(7_200_000 * 3_000 + 5_321), 3_605_321);
+        assert_eq!(time(249) / 5_000, 720);
+        assert_eq!(time(250) / 5_000, 721);
+        assert_eq!(time(149_999), 6_599_980);
+        assert_eq!(time(150_000), 6_600_000);
+        assert_eq!(time(157_500), 6_605_000);
+        assert_eq!(time(1_049_999), 7_199_999);
+        assert_eq!(time(1_050_000), 0);
+        assert_eq!(time(3_749_999), 1_799_999);
+        assert_eq!(time(3_750_000), 1_800_000);
+        assert_eq!(time(3_751_000), 1_820_000);
+        assert_eq!(time(3_840_000), 3_600_000);
+        assert_eq!(time(3_840_000 * 3_000 + 5_321), 3_706_420);
     }
 
     #[test]

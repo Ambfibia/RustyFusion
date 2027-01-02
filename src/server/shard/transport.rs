@@ -2,7 +2,7 @@ use crate::{
     chunk::InstanceID,
     database::DbImpl,
     defines::*,
-    entity::{Combatant, Entity, EntityID, Player, TimeTravel},
+    entity::{Combatant, Entity, EntityID, Player, TimeTravel, TravelService},
     enums::*,
     error::*,
     helpers,
@@ -121,8 +121,10 @@ pub fn warp_use_transportation(
             pkt.eIL != 4 || pkt.iSlotNum != 0) {
             return Err(FFError::build(Severity::Warning, "Invalid Turbo Time request".into()));
         }
-        let fare = trip.cost.checked_mul(if turbo { 2 } else { 1 })
+        let service = TravelService::for_trip(trip)?;
+        let standard_fare = trip.cost.checked_mul(if turbo { 2 } else { 1 })
             .ok_or_else(|| FFError::build(Severity::Warning, "Invalid transportation fare".into()))?;
+        let fare = player.travel_vouchers.fare(service, standard_fare);
         let new_taros = player.get_taros().checked_sub(fare).ok_or_else(|| {
             FFError::build(Severity::Warning, format!("Player {pc_id} cannot afford the trip"))
         })?;
@@ -237,6 +239,7 @@ pub fn warp_use_transportation(
             let id = player.get_id();
             state.entity_map.update(id, None, true);
             state.entity_map.update(id, Some(chunk), true);
+            state.get_player_mut(pc_id)?.complete_trip(service);
         }
 
         Ok(())
@@ -1252,6 +1255,99 @@ mod warp_condition_tests {
                 assert!(state.get_player(1).unwrap().mission_journal.is_mission_completed(822).unwrap());
                 approach(&mut state, technician);
             }
+        }
+    }
+
+    #[test]
+    fn vouchers_charge_and_reward_only_on_successful_arrival() {
+        use crate::{chunk::EntityMap, entity::NPC, net::ClientMessage, server::shard::item::item_use};
+        use std::time::{Duration, SystemTime};
+
+        let tables = tdata_init().unwrap();
+        for (index, trip_id) in [5, 107, 89].into_iter().enumerate() {
+            let trip = tables.get_trip_data(trip_id).unwrap();
+            let skyway = index == 1;
+            let source = if skyway {
+                tables.get_skyway_data(trip.start_location).unwrap()
+            } else {
+                tables.get_scamper_data(trip.start_location).unwrap()
+            };
+            let mut state = ShardServerState::default();
+            state.entity_map = EntityMap::default();
+            let (connections, mut rx) = add_player(&mut state, source.pos, 1);
+            let clients = ClientMap::new(1, &connections);
+            let mut receive = |id| {
+                std::iter::from_fn(|| rx.try_recv().ok()).find_map(|message| match message {
+                    ClientMessage::SendPacket(p) if p.id() == id => Some(p),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("Missing {id:?} for trip {trip_id}"))
+            };
+            let player = state.get_player_mut(1).unwrap();
+            let mut stack = Item::new(ItemType::General, 185 + index as i16);
+            stack.quantity = 2;
+            player.set_item(ItemLocation::Inven, 3, Some(stack)).unwrap();
+            // Activate the other two services and guarantee a matching reward on arrival.
+            let bit = 1 << index;
+            let mut saved = [7 ^ bit, 0, 0, 0];
+            saved[index + 1] = 19;
+            player.travel_vouchers.restore(i32::from_le_bytes(saved)).unwrap();
+            for id in [trip.start_location, trip.end_location] {
+                if skyway { player.unlock_skyway_location(id).unwrap(); }
+                else { player.unlock_scamper_location(id).unwrap(); }
+            }
+            let npc = NPC::new(3, source.npc_type, source.pos, 0, player.instance_id).unwrap();
+            state.entity_map.track(Box::new(npc), TickMode::Never);
+
+            let activate = Packet::new(P_CL2FE_REQ_ITEM_USE, &sP_CL2FE_REQ_ITEM_USE {
+                eIL: 1, iSlotNum: 3, iNanoSlot: 0,
+            }).unwrap();
+            item_use(activate.clone(), &clients, &mut state).unwrap();
+            let reply = receive(P_FE2CL_TRAVEL_VOUCHERS);
+            assert_eq!(reply.read_bytes().len(), 4 + 20);
+            let update = reply.get::<TravelVoucherUpdate>().unwrap();
+            assert_eq!((update.active, update.slot, update.remaining.iID, update.remaining.iOpt), (7, 3, stack.id, 1));
+            assert!(item_use(activate.clone(), &clients, &mut state).is_err());
+            receive(P_FE2CL_REP_PC_ITEM_USE_FAIL);
+            let price = trip.cost * if skyway { 8 } else { 4 } / 5;
+            let travel = Packet::new(P_CL2FE_REQ_PC_WARP_USE_TRANSPORTATION,
+                &sP_CL2FE_REQ_PC_WARP_USE_TRANSPORTATION {
+                    iNPC_ID: 3, iTransporationID: trip_id | if skyway { SKYWAY_TURBO } else { 0 },
+                    eIL: 4, iSlotNum: 0,
+                }).unwrap();
+            state.get_player_mut(1).unwrap().set_taros(price - 1);
+            assert!(warp_use_transportation(travel.clone(), &clients, &mut state).is_err());
+            receive(P_FE2CL_REP_PC_WARP_USE_TRANSPORTATION_FAIL);
+            let player = state.get_player_mut(1).unwrap();
+            assert_eq!(player.travel_vouchers.active(), 7);
+            assert_eq!(player.get_item(ItemLocation::Inven, 3).unwrap().unwrap().quantity, 1);
+            player.set_taros(price);
+            warp_use_transportation(travel, &clients, &mut state).unwrap();
+            let ok = receive(P_FE2CL_REP_PC_WARP_USE_TRANSPORTATION_SUCC);
+            assert_eq!({ ok.get::<sP_FE2CL_REP_PC_WARP_USE_TRANSPORTATION_SUCC>().unwrap().iCandy }, 0);
+            if skyway {
+                let player = state.get_player(1).unwrap();
+                assert_eq!(player.get_taros(), price);
+                assert_eq!(player.travel_vouchers.active(), 7);
+                let start = SystemTime::now();
+                for t in 0..2000 {
+                    if state.get_player(1).unwrap().get_skyway_ride().is_none() { break; }
+                    Player::tick(&mut state, 1, &(start + Duration::from_millis(t * 500)));
+                }
+                assert!(state.get_player(1).unwrap().get_skyway_ride().is_none());
+            }
+            let done = receive(P_FE2CL_TRAVEL_VOUCHERS);
+            let update = done.get::<TravelVoucherUpdate>().unwrap();
+            assert_eq!((update.active, update.slot, update.remaining.iID), (i32::from(7 ^ bit), -1, 0));
+            let reward = receive(P_FE2CL_REP_REWARD_ITEM);
+            let mut reader = PacketReader::new(&reward);
+            let totals = reader.get_struct::<sP_FE2CL_REP_REWARD_ITEM>().unwrap();
+            assert_eq!((totals.m_iCandy, totals.iItemCnt), (0, 1));
+            let item = reader.get_struct::<sItemReward>().unwrap();
+            assert_eq!((item.iSlotNum, item.sItem.iID, item.sItem.iOpt), (3, stack.id, 2));
+            let player = state.get_player(1).unwrap();
+            assert_eq!(player.get_taros(), 0);
+            assert_eq!(player.travel_vouchers.saved(), i32::from(7 ^ bit));
+            item_use(activate, &clients, &mut state).unwrap();
         }
     }
 

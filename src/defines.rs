@@ -31,6 +31,7 @@ pub const ID_OVERWORLD: u32 = 0;
 pub const ID_GUMBALL: i16 = 119;
 pub const ID_NANO_SUMMONER: i16 = 183;
 pub const ID_NANO_CONVERTER: i16 = 184;
+pub const WHITE_COCO_EGG: i32 = 141;
 
 pub const TYPE_NANO_MACHINE: i32 = 640;
 pub const TYPE_GUIDE_CHANGER: i32 = 3035;

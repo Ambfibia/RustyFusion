@@ -1,8 +1,8 @@
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use crate::{
     defines::*,
-    entity::{Combatant, Entity, EntityID},
+    entity::{Combatant, EggPrize, Entity, EntityID},
     enums::{BuffType, ItemLocation, ItemType, SkillType},
     error::*,
     item::Item,
@@ -14,6 +14,16 @@ use crate::{
     state::ShardServerState,
     tabledata::tdata_get,
 };
+
+pub fn finders_floor(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) -> FFResult<()> {
+    if pkt.read_bytes().len() != 4 + std::mem::size_of::<FindersFloor>() {
+        return Err(FFError::build(Severity::Warning, "Invalid Finders Keepers response".into()));
+    }
+    let reply = *pkt.get::<FindersFloor>()?;
+    let pc_id = clients.get_sender().get_player_id()?;
+    state.get_player_mut(pc_id)?.confirm_finders_floor(reply);
+    Ok(())
+}
 
 /// Picks up an E.G.G. Every accepted request is acknowledged, including
 /// reward-only eggs, so the client can correlate its authored pickup notice.
@@ -28,7 +38,12 @@ pub fn shiny_pickup(
     let pc_id = client.get_player_id()?;
 
     (|| {
-        let egg = state.get_egg(egg_id)?;
+        let player = state.get_player(pc_id)?;
+        let private = player.private_egg(egg_id);
+        let egg = match private {
+            Some(egg) => egg,
+            None => state.get_egg(egg_id)?,
+        };
         if !egg.is_live() {
             return Err(FFError::build(
                 Severity::Warning,
@@ -48,13 +63,6 @@ pub fn shiny_pickup(
         let nano_potions = stats.nano_potions;
         let weapon_boosts = stats.weapon_boosts;
 
-        let player = state.get_player(pc_id)?;
-        let native_items=tdata_get().economy_loot(crate::tabledata_contracts::economy::LootCategory::Egg,egg_type,player)?;
-        if let Some(items)=&native_items {
-            let actions=items.iter().map(|i|crate::tabledata_contracts::mission_inventory::InventoryAction{operation:crate::tabledata_contracts::mission_inventory::InventoryOperation::Add,target:crate::tabledata_contracts::mission_inventory::InventoryTarget::Inventory,item:crate::tabledata_contracts::mission_inventory::MissionItem{item_type:i.ty as i16,item_id:i.id,count:i.quantity as u32,..Default::default()}}).collect();
-            player.plan_mission_inventory(&crate::tabledata_contracts::mission_inventory::MissionInventory{start:actions,..Default::default()},false,&[])?;
-        }
-        if native_items.is_none() && crate_id.is_some() { player.find_free_slot(ItemLocation::Inven)?; }
         if player.instance_id != egg_instance
             || player.get_position().distance_to(&egg_pos) > RANGE_INTERACT
         {
@@ -63,16 +71,30 @@ pub fn shiny_pickup(
                 format!("{} tried to pick up an E.G.G. out of reach", player),
             ));
         }
+        let private = private.is_some();
+        if let Some(prize) = egg.prize {
+            let player = state.get_player_mut(pc_id)?;
+            player.collect_white_egg(prize, Instant::now())?;
+            if !matches!(prize, EggPrize::Booster(_)) {
+                send_balances(player, client);
+            }
+            if !private {
+                remove_egg(state, egg_id, respawn_time, summoned)?;
+            }
+            client.send_packet(P_FE2CL_REP_SHINY_PICKUP_SUCC,
+                &sP_FE2CL_REP_SHINY_PICKUP_SUCC { iSkillID: 0, eCSTB: 0 });
+            return Ok(());
+        }
+        let native_items=tdata_get().economy_loot(crate::tabledata_contracts::economy::LootCategory::Egg,egg_type,player)?;
+        if let Some(items)=&native_items {
+            let actions=items.iter().map(|i|crate::tabledata_contracts::mission_inventory::InventoryAction{operation:crate::tabledata_contracts::mission_inventory::InventoryOperation::Add,target:crate::tabledata_contracts::mission_inventory::InventoryTarget::Inventory,item:crate::tabledata_contracts::mission_inventory::MissionItem{item_type:i.ty as i16,item_id:i.id,count:i.quantity as u32,..Default::default()}}).collect();
+            player.plan_mission_inventory(&crate::tabledata_contracts::mission_inventory::MissionInventory{start:actions,..Default::default()},false,&[])?;
+        }
+        if native_items.is_none() && crate_id.is_some() { player.find_free_slot(ItemLocation::Inven)?; }
 
         // take the egg out of the world first, so a double-click can't
         // collect it twice
-        let egg = state.get_egg_mut(egg_id)?;
-        egg.pick_up(SystemTime::now() + respawn_time);
-        state.entity_map.update(EntityID::Egg(egg_id), None, true);
-        if summoned {
-            // a GM-summoned E.G.G. is one-shot; it never comes back
-            state.entity_map.mark_for_cleanup(EntityID::Egg(egg_id));
-        }
+        remove_egg(state, egg_id, respawn_time, summoned)?;
 
         if let Some(effect_id) = effect_id {
             let applied = log_if_failed(apply_egg_effect(
@@ -91,12 +113,7 @@ pub fn shiny_pickup(
             let player = state.get_player_mut(pc_id)?;
             player.set_nano_potions(player.get_nano_potions().saturating_add(nano_potions));
             player.set_weapon_boosts(player.get_weapon_boosts().saturating_add(weapon_boosts));
-            let reward = sP_FE2CL_REP_REWARD_ITEM {
-                m_iCandy: player.get_taros() as i32, m_iFusionMatter: player.get_fusion_matter() as i32,
-                m_iBatteryN: player.get_nano_potions() as i32, m_iBatteryW: player.get_weapon_boosts() as i32,
-                iItemCnt: 0, iFatigue: 100, iFatigue_Level: 1, iNPC_TypeID: unused!(), iTaskID: unused!(),
-            };
-            client.send_packet(P_FE2CL_REP_REWARD_ITEM, &reward);
+            send_balances(player, client);
         }
 
         if let Some(items)=native_items {crate::economy::give_items(state.get_player_mut(pc_id)?,&items)?;}
@@ -110,6 +127,24 @@ pub fn shiny_pickup(
         let resp = sP_FE2CL_REP_SHINY_PICKUP_FAIL::default();
         client.send_packet(P_FE2CL_REP_SHINY_PICKUP_FAIL, &resp);
     })
+}
+
+fn remove_egg(state: &mut ShardServerState, id: i32, delay: std::time::Duration, summoned: bool) -> FFResult<()> {
+    state.get_egg_mut(id)?.pick_up(SystemTime::now() + delay);
+    state.entity_map.update(EntityID::Egg(id), None, true);
+    if summoned {
+        state.entity_map.mark_for_cleanup(EntityID::Egg(id));
+    }
+    Ok(())
+}
+
+fn send_balances(player: &crate::entity::Player, client: &crate::net::FFClient) {
+    let reward = sP_FE2CL_REP_REWARD_ITEM {
+        m_iCandy: player.get_taros() as i32, m_iFusionMatter: player.get_fusion_matter() as i32,
+        m_iBatteryN: player.get_nano_potions() as i32, m_iBatteryW: player.get_weapon_boosts() as i32,
+        iItemCnt: 0, iFatigue: 100, iFatigue_Level: 1, iNPC_TypeID: unused!(), iTaskID: unused!(),
+    };
+    client.send_packet(P_FE2CL_REP_REWARD_ITEM, &reward);
 }
 
 /// Applies the E.G.G.'s skill to the player who picked it up.

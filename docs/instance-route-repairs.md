@@ -35,7 +35,7 @@ rejected by the existing coverage guard; map135 still has valid warp284.
 ## Explicit authored placement repairs
 
 Placement keys40000–40020 are reserved for this migration. Missing portal types
-are instantiated at their paired warp's exact original endpoint. These numbers
+are anchored at their paired warp's endpoint. These numbers
 are source-derived anchors, not evidence that the original client placed an
 actor at that point. The actor exists in the production server tables for normal
 clients, outside the validation runner.
@@ -46,7 +46,7 @@ clients, outside the validation runner.
 | 5 | 670 in overworld at warp10's endpoint. | 671 inside5 at warp9's endpoint. |
 | 8 | 677 in overworld at warp17's endpoint. | 678 inside8 at warp16's endpoint. |
 | 18 | 1048 in overworld at warp37's endpoint. | 1049 inside18 at warp36's endpoint. |
-| 130 | 3123 in overworld at warp277's endpoint. | 3128 inside130 at warp272's endpoint. The pre-existing3128 actor is preserved. |
+| 130 | 3123 at warp277's overworld XY, on the square at Z = -5690. The player still arrives at Z = -5600. | 3128 inside130 at warp272's endpoint. The pre-existing3128 actor is preserved. |
 | 142 | 693 in overworld at warp306's endpoint. | 1587 inside142 at warp305's endpoint. |
 | 143 | 1588 in overworld at warp308's endpoint. | 1593 inside143 at warp307's endpoint. |
 | 144 | 1597 in overworld at warp310's endpoint. | 1598 inside144 at warp309's endpoint. |

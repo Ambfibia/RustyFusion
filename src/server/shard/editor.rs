@@ -5,7 +5,7 @@ use crate::{
     chunk::{InstanceID, TickMode, MAP_SIZE, MAP_SQUARE_SIZE},
     config::config_get,
     defines::{CN_ACCOUNT_LEVEL__DEVELOPER, CN_ACCOUNT_LEVEL__GM, ID_OVERWORLD},
-    entity::{Combatant, Egg, Entity, EntityID, NPC},
+    entity::{npc_id::SpawnId, Combatant, Egg, Entity, EntityID, NPC},
     error::{log, FFError, FFResult, Severity},
     net::{
         packet::{sP_CL2FE_REQ_PC_TASK_START, NativeMapInvalidation, Packet, PacketID::*},
@@ -18,6 +18,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 mod routes;
+pub(crate) mod achievements;
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
@@ -144,13 +145,49 @@ impl NpcDialogue {
 #[derive(Default, Serialize, Deserialize, Clone)]
 struct Changes {
     placements: BTreeMap<String, Placement>,
+    // Server-owned IDs for persistent new:<uuid> rows. Keep these out of the
+    // editable placement payload, including when a client duplicates a row.
+    #[serde(default)]
+    npc_slots: BTreeMap<String, u32>,
+    #[serde(default)]
+    next_npc_slot: u32,
     missions: BTreeMap<String, MissionEdit>,
     #[serde(default)]
     dialogues: BTreeMap<i32, NpcDialogue>,
     #[serde(default)]
+    achievements: BTreeMap<String, achievements::Definition>,
+    #[serde(default)]
     routes: BTreeMap<String, routes::Route>,
     #[serde(default)]
     route_names: BTreeMap<String, String>,
+}
+
+impl Changes {
+    fn prepare_npc_slots(&mut self) -> FFResult<()> {
+        let mut used = std::collections::HashSet::new();
+        for (key, &slot) in &self.npc_slots {
+            if SpawnId::editor(slot).is_none() || !used.insert(slot) {
+                return Err(invalid(&format!("Invalid or duplicate NPC slot for {key}")));
+            }
+            self.next_npc_slot = self.next_npc_slot.max(slot + 1);
+        }
+        // Old saves only have UUIDs. BTreeMap order makes their initial
+        // assignment repeatable until the next atomic world edit saves it.
+        for (key, row) in &self.placements {
+            if key != &row.key {
+                return Err(invalid("Saved placement does not match its key"));
+            }
+            if row.deleted || row.kind == 1 || !key.starts_with("new:") || self.npc_slots.contains_key(key) {
+                continue;
+            }
+            if SpawnId::editor(self.next_npc_slot).is_none() {
+                return Err(invalid("No permanent editor NPC IDs left"));
+            }
+            self.npc_slots.insert(key.clone(), self.next_npc_slot);
+            self.next_npc_slot += 1;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -177,6 +214,7 @@ struct Request {
     edit: MissionEdit,
     mission: i32,
     dialogue: NpcDialogue,
+    achievement: Option<achievements::Definition>,
     route: routes::Route,
 }
 fn invalid(reason: &str) -> FFError {
@@ -299,7 +337,7 @@ pub(crate) fn restore(state: &mut ShardServerState) {
 }
 
 fn restore_from(state: &mut ShardServerState, path: PathBuf) {
-    let changes = match fs::read(&path)
+    let mut changes = match fs::read(&path)
         .and_then(|bytes| serde_json::from_slice::<Changes>(&bytes).map_err(Into::into))
     {
         Ok(changes) => changes,
@@ -312,6 +350,10 @@ fn restore_from(state: &mut ShardServerState, path: PathBuf) {
             return;
         }
     };
+    if let Err(error) = changes.prepare_npc_slots() {
+        log(Severity::Warning, &format!("Cannot restore {}: {}. Editor is read-only.", path.display(), error.get_msg()));
+        return;
+    }
     let placements = changes.placements.values().cloned().collect::<Vec<_>>();
     state.entity_map.editor.changes = changes;
     for row in &placements {
@@ -354,11 +396,17 @@ fn spawn(
         map.update(id, Some(chunk), true);
         ids.push(id);
     } else {
+        let spawn_id = if temporary {
+            None
+        } else {
+            Some(map.editor.changes.npc_slots.get(&row.key).copied()
+                .and_then(SpawnId::editor).ok_or_else(|| invalid("Missing permanent NPC ID"))?)
+        };
         let npcs = if row.kind == 2 {
-            tdata_get().make_editor_group(map, channel, row.ty, row.group)
+            tdata_get().make_editor_group(map, channel, row.ty, row.group, spawn_id)
         } else {
             vec![NPC::new(
-                map.gen_next_npc_id(),
+                spawn_id.map_or_else(|| map.gen_next_npc_id(), |id| id.network(channel, 0)),
                 row.ty,
                 row.pos(),
                 row.angle,
@@ -623,6 +671,10 @@ fn execute(
     if matches!(req.action.as_str(), "routes" | "saveRoute" | "renameRoute" | "playRoute") {
         return routes::execute(req, client, state);
     }
+    if matches!(req.action.as_str(), "achievement" | "resetAchievement") {
+        achievements::edit(state, pc, req, client)?;
+        return Ok((result, false));
+    }
     if req.action == "start" {
         return Ok((result, restart(state, client, pc, req.mission)?));
     }
@@ -815,10 +867,12 @@ fn execute(
         }
         if row.deleted && row.key.starts_with("new:") {
             next.placements.remove(&row.key);
+            next.npc_slots.remove(&row.key);
         } else {
             next.placements.insert(row.key.clone(), row.clone());
         }
     }
+    next.prepare_npc_slots()?;
     state.entity_map.editor.save(next)?;
     for row in &changes {
         apply(state, row, true)?;
@@ -905,6 +959,8 @@ mod tests {
             "renameRoute",
             "playRoute",
             "assignRoute",
+            "achievement",
+            "resetAchievement",
         ] {
             let pkt = encode(P_CL2FE_WORLD_EDIT, &json!({"action":action,"id":43})).unwrap();
             handle(pkt, client, &mut state).unwrap();
@@ -1051,6 +1107,75 @@ mod tests {
     }
 
     #[test]
+    fn persistent_npc_ids_survive_deletion_addition_and_restore() {
+        let (mut state, clients, _) = fixture();
+        let client = &clients[&1];
+        let file = IsolatedFile::new();
+        restore_from(&mut state, file.0.clone());
+        let pos = Position::new(390034, 371673, -5956);
+        state.get_player_mut(1).unwrap().set_position(pos);
+        let add = json!({"action":"add", "count":2, "row":{
+            "ty":3470, "x":pos.x, "y":pos.y, "z":pos.z
+        }});
+        execute(request(add.clone()), client, &mut state).unwrap();
+        let group = tdata_get().editor_catalog().into_iter()
+            .find(|&(ty, group, boss)| ty == 253 && group != -1 && !boss).unwrap().1;
+        execute(request(json!({"action":"summon","count":1,"row":{"ty":253,"kind":2,"group":group}})),
+            client, &mut state).unwrap();
+        execute(request(json!({"action":"persist"})), client, &mut state).unwrap();
+        let before: HashMap<_, _> = state.entity_map.editor.live.iter()
+            .map(|(key, slot)| (key.clone(), slot.ids.clone())).collect();
+        let victim = state.entity_map.editor.changes.placements.values()
+            .find(|row| row.kind == 0).unwrap().clone();
+        execute(request(json!({"action":"delete","row":victim})), client, &mut state).unwrap();
+        execute(request(add), client, &mut state).unwrap();
+        let (mut restored, _, _) = fixture();
+        for _ in 0..10 {
+            restored.entity_map.gen_next_npc_id();
+        }
+        restore_from(&mut restored, file.0.clone());
+        for (key, slot) in &restored.entity_map.editor.live {
+            assert_ne!(key.1, victim.key);
+            assert_eq!(slot.ids, state.entity_map.editor.live[key].ids);
+            if let Some(old) = before.get(key) {
+                assert_eq!(&slot.ids, old);
+            } else {
+                assert!(!before.values().any(|ids| ids.contains(&slot.ids[0])));
+            }
+            if slot.row.kind == 2 {
+                assert_eq!(slot.ids.len(), 3);
+                for id in &slot.ids[..2] {
+                    let npc = restored.entity_map.get_entity::<NPC>(*id).unwrap();
+                    assert_eq!(npc.tight_follow.unwrap().0, slot.ids[2]);
+                }
+            }
+        }
+        assert_eq!(restored.entity_map.editor.live.len(), before.len() + config_get().shard.num_channels.get() as usize);
+    }
+
+    #[test]
+    fn legacy_editor_placement_ids_are_assigned_once_and_conflicts_are_rejected() {
+        let mut saved: Changes = serde_json::from_value(json!({
+            "placements": {
+                "new:b": {"key":"new:b","kind":0},
+                "new:c": {"key":"new:c","kind":2},
+                "new:egg": {"key":"new:egg","kind":1},
+                "npc:1:2": {"key":"npc:1:2","kind":0}
+            }, "missions": {}
+        })).unwrap();
+        saved.prepare_npc_slots().unwrap();
+        assert_eq!(saved.npc_slots.len(), 2);
+        let slot = saved.npc_slots["new:b"];
+        let mut restored: Changes = serde_json::from_value(json!(saved)).unwrap();
+        restored.placements.insert("new:a".into(), Placement { key: "new:a".into(), ..Default::default() });
+        restored.prepare_npc_slots().unwrap();
+        assert_eq!(restored.npc_slots["new:b"], slot);
+        assert_ne!(restored.npc_slots["new:a"], slot);
+        restored.npc_slots.insert("new:c".into(), slot);
+        assert!(restored.prepare_npc_slots().is_err());
+    }
+
+    #[test]
     fn editor_promotes_moves_reloads_and_deletes_without_changing_the_source() {
         let (mut state, clients, _) = fixture();
         let client = &clients[&1];
@@ -1094,6 +1219,86 @@ mod tests {
                 .placements
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn defeat_achievement_uses_the_mob_type_and_freezes_after_unlock() {
+        let (mut state, clients, mut rx) = fixture();
+        let file = IsolatedFile::new();
+        restore_from(&mut state, file.0.clone());
+        let item = json!({
+            "key": "565589c75b7b4ee1ae1ca7571d95be11", "title": "First victory",
+            "description": "", "icon": 0, "secret": false,
+            "defeat": true, "npc": 249, "comparison": 0, "value": 1
+        });
+        let add = request(json!({"action":"achievement","achievement":item}));
+        execute(add, &clients[&1], &mut state).unwrap();
+        let origin = state.get_player(1).unwrap().get_position();
+        for id in [901, 902] {
+            let mob = NPC::new(id, 249, origin, 0, InstanceID::default()).unwrap();
+            state.entity_map.track(Box::new(mob), TickMode::WhenLoaded);
+            crate::helpers::on_mob_defeated(id, EntityID::Player(1), &mut state, &mut rand::thread_rng()).unwrap();
+        }
+        let mut notifications = 0;
+        while let Ok(ClientMessage::SendPacket(packet)) = rx.try_recv() {
+            if packet.id() != P_FE2CL_ACHIEVEMENT { continue; }
+            let update: Value = serde_json::from_slice(&packet.read_bytes()[4..]).unwrap();
+            if update["notify"] == true {
+                notifications += 1;
+                assert_eq!(update["count"], 1);
+                assert_eq!(update["unlocked"], true);
+            }
+        }
+        assert_eq!(notifications, 1);
+    }
+
+    #[test]
+    fn achievements_are_private_until_earned_and_reset_only_for_the_owner() {
+        let (mut state, clients, mut rx) = fixture();
+        let file = IsolatedFile::new();
+        restore_from(&mut state, file.0.clone());
+        let client = &clients[&1];
+        let item = json!({
+            "key": "565589c75b7b4ee1ae1ca7571d95be11", "title": "Первый разговор",
+            "description": "Поздороваться дважды", "icon": 1, "secret": true,
+            "defeat": false, "npc": 1982, "comparison": 1, "value": 1
+        });
+        let add = json!({"action":"achievement","achievement":item});
+        execute(request(add.clone()), client, &mut state).unwrap();
+        let mut read = || {
+            let ClientMessage::SendPacket(update) = rx.try_recv().ok()? else { panic!() };
+            assert_eq!(update.id(), P_FE2CL_ACHIEVEMENT);
+            Some(serde_json::from_slice::<Value>(&update.read_bytes()[4..]).unwrap())
+        };
+        assert_eq!(read().unwrap()["count"], 0);
+        state.get_player_mut(1).unwrap().perms = 99;
+        achievements::sync(&state, 1, client).unwrap();
+        achievements::record(&mut state, 1, 1982, true);
+        achievements::record(&mut state, 1, 1982, false);
+        assert!(read().is_none());
+        achievements::record(&mut state, 1, 1982, false);
+        let unlock = read().unwrap();
+        assert_eq!(unlock["notify"], true);
+        assert_eq!(unlock["count"], 2);
+        achievements::record(&mut state, 1, 1982, false);
+        assert!(read().is_none());
+        let saved = state.get_player(1).unwrap().achievements.saved();
+        let (mut restored, _, _) = fixture();
+        restore_from(&mut restored, file.0.clone());
+        restored.get_player_mut(1).unwrap().achievements.restore(saved).unwrap();
+        achievements::sync(&restored, 1, client).unwrap();
+        let snapshot = read().unwrap();
+        assert_eq!(snapshot["unlocked"], true);
+        assert_eq!(snapshot["notify"], false);
+        let reset = json!({"action":"resetAchievement","achievement":item});
+        assert!(execute(request(reset.clone()), client, &mut state).is_err());
+        execute(request(reset), client, &mut restored).unwrap();
+        assert_eq!(read().unwrap()["count"], 0);
+        achievements::sync(&state, 1, client).unwrap();
+        assert_eq!(read().unwrap()["unlocked"], true);
+        let mut conflict = add;
+        conflict["achievement"]["value"] = json!(2);
+        assert!(execute(request(conflict), client, &mut restored).is_err());
     }
 
     #[test]
@@ -1166,6 +1371,23 @@ mod tests {
         )
     }
 
+    fn place_mission_contact(state: &mut ShardServerState, ty: i32, pos: Position) -> i32 {
+        let mut point = Placement {
+            ty,
+            key: format!("new:{ty}"),
+            ..Default::default()
+        };
+        point.set_pos(pos, 0);
+        let changes = &mut state.entity_map.editor.changes;
+        changes.placements.insert(point.key.clone(), point.clone());
+        changes.prepare_npc_slots().unwrap();
+        spawn(state, &point, 1, false).unwrap();
+        let EntityID::NPC(id) = state.entity_map.editor.live[&(1, point.key)].ids[0] else {
+            panic!("expected an NPC");
+        };
+        id
+    }
+
     #[test]
     fn editor_mission_follows_only_earned_stages_without_rechecking_offer_requirements() {
         use crate::net::{packet::sP_CL2FE_REQ_PC_TASK_END, ClientMap};
@@ -1175,18 +1397,7 @@ mod tests {
         let client = &clients[&1];
         let mut contacts = HashMap::new();
         for ty in [701, 713, 707] {
-            let point = Placement {
-                ty,
-                key: ty.to_string(),
-                x: 340000,
-                y: 220000,
-                z: -5100,
-                ..Default::default()
-            };
-            spawn(&mut state, &point, 1, false).unwrap();
-            let EntityID::NPC(id) = state.entity_map.editor.live[&(1, point.key)].ids[0] else {
-                panic!("expected an NPC");
-            };
+            let id = place_mission_contact(&mut state, ty, Position::new(340000, 220000, -5100));
             contacts.insert(ty, id);
         }
         let end = |state: &mut ShardServerState, task, contact| {
@@ -1267,15 +1478,7 @@ mod tests {
         let (mut state, clients, _) = fixture();
         let client = &clients[&1];
         let origin = Position::new(340000, 220000, -5100);
-        let point = Placement {
-            ty: 701,
-            key: "test".into(),
-            x: origin.x,
-            y: origin.y,
-            z: origin.z,
-            ..Default::default()
-        };
-        spawn(&mut state, &point, 1, false).unwrap();
+        place_mission_contact(&mut state, 701, origin);
         state
             .get_player_mut(1)
             .unwrap()
@@ -1300,6 +1503,29 @@ mod tests {
         let journal = &state.get_player(1).unwrap().mission_journal;
         assert!(journal.is_mission_completed(7).unwrap());
         assert_eq!(ids, journal.get_current_task_ids());
+    }
+
+    #[test]
+    fn finders_white_egg_can_be_placed_and_reloaded_by_the_gm_editor() {
+        let (mut state, clients, _) = fixture();
+        let client = &clients[&1];
+        let file = IsolatedFile::new();
+        restore_from(&mut state, file.0.clone());
+        let send = |state: &mut ShardServerState, value|
+            execute(request(value), client, state).map(|result| result.0).unwrap();
+        let catalog = send(&mut state, json!({"action":"catalog"}));
+        assert!(catalog.iter().any(|row| row["kind"] == 1 && row["ty"] == 141));
+        send(&mut state, json!({"action":"summon","count":1,"row":{"kind":1,"ty":141}}));
+        send(&mut state, json!({"action":"persist"}));
+        let (mut restored, _, _) = fixture();
+        restore_from(&mut restored, file.0.clone());
+        let rows = send(&mut restored, json!({"action":"nearby"}));
+        assert!(rows.iter().any(|row| row["kind"] == 1 && row["ty"] == 141
+            && row["temporary"] == false));
+        let spawn = restored.entity_map.editor.live.values().next().unwrap();
+        let egg = restored.entity_map.get_entity::<Egg>(spawn.ids[0]).unwrap();
+        assert!(egg.prize.is_some());
+        assert!(!egg.visible_to(restored.get_player(1).unwrap()));
     }
 
     #[test]

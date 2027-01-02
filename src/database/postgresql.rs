@@ -112,6 +112,8 @@ impl PostgresDatabase {
         Self::exec(&mut db_client, "create_buddy_messages", &[]).await?;
         Self::exec(&mut db_client,"create_native_mission_state",&[]).await?;
         Self::exec(&mut db_client, "migrate_nano_style", &[]).await?;
+        Self::exec(&mut db_client, "migrate_travel_vouchers", &[]).await?;
+        Self::exec(&mut db_client, "migrate_achievements", &[]).await?;
         let columns = db_client
             .query_one(
                 "SELECT bool_or(attname = 'mentorcount'), bool_or(attname = 'playeronly')
@@ -329,6 +331,8 @@ impl PostgresDatabase {
                     .to_bytes()
                     .as_slice(),
                 &Int::from(player.get_guide_count()),
+                &player.travel_vouchers.saved(),
+                &player.achievements.saved(),
             ],
         )
         .await?;
@@ -512,6 +516,8 @@ impl PostgresDatabase {
 
         let guide: PlayerGuide = (row.get::<_, Int>("Mentor") as i16).try_into()?;
         player.restore_guide(guide, row.try_get("MentorCount")?)?;
+        player.travel_vouchers.restore(row.try_get("TravelVouchers")?)?;
+        player.achievements.restore(row.try_get("Achievements")?)?;
 
         let skyway_bytes: &[u8] = row.get("SkywayLocationFlag");
         player.flags.skyway_flags =

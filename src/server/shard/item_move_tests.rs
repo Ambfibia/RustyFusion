@@ -518,6 +518,99 @@ fn trading_player_cannot_move_and_keeps_items() {
 }
 
 #[test]
+fn finders_private_sites_manual_interest_and_cooldown() {
+    use super::egg::{finders_floor, shiny_pickup};
+    use crate::{
+        chunk::MAP_SQUARE_SIZE, entity::{Combatant, Egg, EggPrize}, enums::BuffID, Position,
+    };
+    use std::time::{Duration, Instant};
+
+    let (mut state, clients, mut owner, mut observer) = fixture();
+    let origin = Position::new(672305, 111371, -5305);
+    for id in [1, 2] {
+        let pc = state.get_player_mut(id).unwrap();
+        pc.set_position(origin);
+        let (eid, chunk) = (pc.get_id(), pc.get_chunk_coords());
+        state.entity_map.update(eid, Some(chunk), false);
+    }
+    let manual = state.entity_map.gen_next_egg_id();
+    let mut egg = Egg::new(manual, WHITE_COCO_EGG, origin, InstanceID::default(), false);
+    egg.prize = Some(EggPrize::Taros(450));
+    let chunk = egg.get_chunk_coords();
+    let eid = state.entity_map.track(Box::new(egg), TickMode::Always);
+    state.entity_map.update(eid, Some(chunk), true);
+    let pick = |state: &mut ShardServerState, sender, id| {
+        let req = Packet::new(P_CL2FE_REQ_SHINY_PICKUP,
+            &sP_CL2FE_REQ_SHINY_PICKUP { iShinyID: id }).unwrap();
+        shiny_pickup(req, &ClientMap::new(sender, &clients), state)
+    };
+    let pc = state.get_player_mut(1).unwrap();
+    pc.unlock_nano(14).unwrap().tune(Some(40));
+    pc.change_nano(0, Some(14)).unwrap();
+    let enable = |state: &mut ShardServerState| assert!(state.get_player_mut(1).unwrap().activate_nano(0).unwrap());
+    let floor = |state: &mut ShardServerState, sender, id, z| {
+        let req = Packet::new(P_CL2FE_FINDERS_FLOOR, &FindersFloor { id, z }).unwrap();
+        assert_eq!(req.read_bytes().len(), 12);
+        finders_floor(req, &ClientMap::new(sender, &clients), state).unwrap();
+    };
+    let read = |packets: &[Packet], kind| {
+        let pkt = packets.iter().find(|p| p.id() == kind).unwrap();
+        assert_eq!(pkt.read_bytes().len(), 28);
+        pkt.get::<sP_FE2CL_SHINY_NEW>().unwrap().ShinyAppearanceData
+    };
+    assert!(drain(&mut owner).is_empty() && drain(&mut observer).is_empty());
+    assert!(pick(&mut state, 1, manual).is_err());
+    assert!(state.get_egg(manual).unwrap().is_live());
+    let now = Instant::now();
+    enable(&mut state);
+    Player::tick_finders(&mut state, 1, now);
+    let packets = drain(&mut owner);
+    assert_eq!({read(&packets, P_FE2CL_SHINY_ENTER).iShiny_ID}, manual);
+    let blocked = read(&packets, P_FE2CL_FINDERS_SITE);
+    assert!(pick(&mut state, 1, blocked.iShiny_ID).is_err());
+    floor(&mut state, 1, blocked.iShiny_ID, i32::MIN);
+    Player::tick_finders(&mut state, 1, now);
+    let offer = read(&drain(&mut owner), P_FE2CL_FINDERS_SITE);
+    let id = offer.iShiny_ID;
+    assert_ne!(id, {blocked.iShiny_ID});
+    assert_eq!(offer.iX / MAP_SQUARE_SIZE, origin.x / MAP_SQUARE_SIZE);
+    assert_eq!(offer.iY / MAP_SQUARE_SIZE, origin.y / MAP_SQUARE_SIZE);
+    assert_eq!({offer.iShinyType}, WHITE_COCO_EGG);
+    assert!(drain(&mut observer).is_empty());
+    floor(&mut state, 2, id, offer.iZ);
+    assert!(drain(&mut observer).is_empty());
+    floor(&mut state, 1, id, offer.iZ - 1);
+    let placed = read(&drain(&mut owner), P_FE2CL_SHINY_NEW);
+    assert_eq!({placed.iZ}, offer.iZ - 1);
+    assert!(state.get_egg(id).is_err());
+    let position = Position::new(placed.iX, placed.iY, placed.iZ);
+    for pc in [1, 2] {
+        state.get_player_mut(pc).unwrap().set_position(position);
+    }
+    assert!(pick(&mut state, 2, id).is_err());
+    pick(&mut state, 1, id).unwrap();
+    assert!(pick(&mut state, 1, id).is_err());
+    let packets = drain(&mut owner);
+    for kind in [P_FE2CL_SHINY_EXIT, P_FE2CL_REP_SHINY_PICKUP_SUCC, P_FE2CL_REP_REWARD_ITEM] {
+        assert_eq!(packets.iter().filter(|p| p.id() == kind).count(), 1);
+    }
+    state.get_player_mut(1).unwrap().remove_buff(BuffID::MiniMapTreasure, None);
+    Player::tick_finders(&mut state, 1, now + Duration::from_secs(8));
+    assert!(drain(&mut owner).iter().any(|p| p.id() == P_FE2CL_SHINY_EXIT));
+    enable(&mut state);
+    Player::tick_finders(&mut state, 1, now + Duration::from_secs(19));
+    assert!(drain(&mut owner).iter().all(|p| p.id() != P_FE2CL_FINDERS_SITE));
+    Player::tick_finders(&mut state, 1, now + Duration::from_secs(21));
+    read(&drain(&mut owner), P_FE2CL_FINDERS_SITE);
+    let pc = state.get_player_mut(1).unwrap();
+    pc.set_position(origin);
+    let before = pc.get_taros();
+    pick(&mut state, 1, manual).unwrap();
+    assert_eq!(state.get_player(1).unwrap().get_taros(), before + 450);
+    assert!(!state.get_egg(manual).unwrap().is_live());
+}
+
+#[test]
 fn golden_pickup_and_coco_purchase_open_in_the_inventory_slot() {
     use super::{
         egg::shiny_pickup,

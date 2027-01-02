@@ -66,6 +66,8 @@ CREATE TABLE IF NOT EXISTS Players (
     Mentor             INTEGER DEFAULT 5 NOT NULL,
     MentorCount        INTEGER DEFAULT 0 NOT NULL CHECK (MentorCount BETWEEN 0 AND 32767),
     PlayerOnly         INTEGER DEFAULT 0 NOT NULL CHECK (PlayerOnly IN (0, 1)),
+    TravelVouchers     INTEGER DEFAULT 0 NOT NULL,
+    Achievements       TEXT DEFAULT '{}' NOT NULL,
     CurrentMissionID   INTEGER DEFAULT 0 NOT NULL,
     WarpLocationFlag   INTEGER DEFAULT 0 NOT NULL,
     SkywayLocationFlag BLOB NOT NULL,
