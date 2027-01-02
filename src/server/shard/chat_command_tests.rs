@@ -398,6 +398,7 @@ async fn persistent_commands_use_isolated_accounts_and_rewards() {
         let id = uuid::Uuid::new_v4().to_string();
         let root = work.join(&id);
         fs::create_dir_all(&root).unwrap();
+        crate::tabledata::copy_test_actors(&root);
         for name in [
             "xdt.json",
             "worldnames.json",
@@ -765,6 +766,8 @@ fn whois_requires_access_and_unknown_slash_commands_stay_out_of_chat() {
 fn timescale_is_shared_and_rejects_invalid_or_unprivileged_commands() {
     let mut f = fixture(99, 5);
     f.chat("/timescale 2");
+    f.chat("/time 1800");
+    assert!(drain(&mut f.observer_rx).is_empty());
     assert_eq!(f.state.entity_map.world_rate, None);
     f.state.get_player_mut(1).unwrap().perms = 50;
     for command in ["/timescale", "/timescale -1", "/timescale NaN", "/timescale inf", "/timescale 1 2"] {
@@ -778,6 +781,23 @@ fn timescale_is_shared_and_rejects_invalid_or_unprivileged_commands() {
     assert_eq!(&rate.read_bytes()[8..], &1.5_f32.to_le_bytes());
     f.chat("/timescale 0");
     assert_eq!(f.state.entity_map.world_rate, Some(0.0));
+    drain(&mut f.observer_rx);
+    for bad in ["/time", "/time 900", "/time 2400", "/time 1260", "/time 23:59", "/time 0000 1", "/time +100", "/timescale default 1"] {
+        f.chat(bad);
+        assert!(drain(&mut f.observer_rx).is_empty(), "{bad}");
+    }
+    f.chat("/time 1800");
+    let update = drain(&mut f.observer_rx);
+    assert_eq!(update[0].id(), P_FE2CL_WORLD_RATE);
+    assert_eq!(&update[0].read_bytes()[4..8], &5_400_000_i32.to_le_bytes());
+    assert_eq!(&update[0].read_bytes()[8..], &0_f32.to_le_bytes());
+    f.chat("/timescale default");
+    assert_eq!(f.state.entity_map.world_rate, None);
+    let update = drain(&mut f.observer_rx);
+    assert_eq!(update[0].id(), P_FE2CL_WORLD_TIME);
+    assert_eq!(&update[0].read_bytes()[4..], &5_400_000_i32.to_le_bytes());
+    f.chat("/time 0000");
+    assert_eq!(&drain(&mut f.observer_rx)[0].read_bytes()[4..], &0_i32.to_le_bytes());
 }
 
 #[test]

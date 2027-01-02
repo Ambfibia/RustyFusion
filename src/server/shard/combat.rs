@@ -185,7 +185,7 @@ pub fn nano_skill_use(
     // 0 normally, top tier when the nano is boosted by a gumball
     let skill_level = player.get_nano_skill_level();
 
-    let Some(skill) = nano.get_skill() else {
+    let Some(skill) = player.active_nano_skill() else {
         return Err(FFError::build(
             Severity::Warning,
             format!("{} tried to use a skill from a nano with no skill", player),
@@ -412,9 +412,9 @@ fn finish_nano_skill(
         return Ok(());
     }
 
-    let nano = state
-        .get_player_mut(pc_id)
-        .unwrap()
+    let player = state.get_player_mut(pc_id)?;
+    let visible = player.visible_nano();
+    let nano = player
         .get_active_nano_mut()
         .ok_or(FFError::build(
             Severity::Warning,
@@ -427,7 +427,7 @@ fn finish_nano_skill(
     nano.start_skill_cooldown(skill.cooldown);
 
     let target_cnt = results.len() as i32;
-    let skill_id = nano.selected_skill.unwrap();
+    let skill_id = visible.iSkillID;
     let nano_stamina = nano.get_stamina();
     let nano_deactive = nano_stamina == 0;
     let nano_id = nano.get_id();
@@ -463,7 +463,7 @@ fn finish_nano_skill(
             iArg2: pkt.iArg2,
             iArg3: pkt.iArg3,
             bNanoDeactive: nano_deactive as i32,
-            iNanoID: nano_id,
+            iNanoID: visible.iID,
             iNanoStamina: nano_stamina,
             eST: skill_type,
             iTargetCnt: target_cnt,

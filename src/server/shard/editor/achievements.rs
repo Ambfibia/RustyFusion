@@ -8,6 +8,8 @@ pub(super) struct Definition {
     title: String,
     description: String,
     secret: bool,
+    #[serde(default, rename = "secretDescription")]
+    secret_description: bool,
     icon: i16,
     defeat: bool,
     npc: i32,
@@ -54,28 +56,64 @@ impl Definition {
             }
     }
 
-    fn send(&self, player: &Player, client: &FFClient, notify: bool) -> FFResult<()> {
-        let count = player
-            .achievements
-            .0
-            .get(&self.key)
-            .copied()
-            .unwrap_or_default();
-        let unlocked = self.satisfied(count);
-        if self.secret && !unlocked && player.perms > CN_ACCOUNT_LEVEL__DEVELOPER as i16 {
+    fn counter<'a>(&'a self, changes: &'a Changes) -> &'a str {
+        changes.achievement_counters.get(&self.key).unwrap_or(&self.key)
+    }
+
+    fn unlocked(&self, count: i32) -> bool {
+        // An edited rule may have matched an earlier event in the saved sequence 1..=count.
+        let event = match self.comparison {
+            -1 => count.min(1),
+            0 => count.min(self.value),
+            _ => count,
+        };
+        self.satisfied(event)
+    }
+
+    fn visible(&self, player: &Player, changes: &Changes) -> bool {
+        !self.secret || player.perms <= CN_ACCOUNT_LEVEL__DEVELOPER as i16
+            || self.unlocked(player.achievements.read(self.counter(changes)).0)
+    }
+
+    fn send(&self, player: &Player, client: &FFClient, key: &str, notify: bool) -> FFResult<()> {
+        let (count, unlocked_at) = player.achievements.read(key);
+        let unlocked = self.unlocked(count);
+        let hide = !unlocked && player.perms > CN_ACCOUNT_LEVEL__DEVELOPER as i16;
+        if self.secret && hide {
             return Ok(());
         }
+        let mut item = json!(self);
+        if self.secret_description && hide {
+            item["description"] = json!("");
+        }
         client.send_payload(encode(P_FE2CL_ACHIEVEMENT, &json!({
-            "achievement": self, "count": count, "unlocked": unlocked, "notify": notify && unlocked
+            "achievement": item, "count": count, "unlocked": unlocked, "notify": notify && unlocked,
+            "unlockedAt": if unlocked { unlocked_at } else { 0 }
         }))?);
         Ok(())
     }
 }
 
+// Existing saves contain a bare integer, including for previously earned trophies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Counter {
+    Count(i32),
+    Earned { count: i32, at: u32 },
+}
+
 #[derive(Default, Debug, Clone)]
-pub(crate) struct Progress(BTreeMap<String, i32>);
+pub(crate) struct Progress(BTreeMap<String, Counter>);
 
 impl Progress {
+    fn read(&self, key: &str) -> (i32, u32) {
+        match self.0.get(key) {
+            Some(Counter::Earned { count, at }) => (*count, *at),
+            Some(Counter::Count(count)) => (*count, 0),
+            None => (0, 0),
+        }
+    }
+
     pub(crate) fn saved(&self) -> String {
         serde_json::to_string(&self.0).expect("integer achievement counters")
     }
@@ -88,8 +126,9 @@ impl Progress {
 
 pub(crate) fn sync(state: &ShardServerState, pc: i32, client: &FFClient) -> FFResult<()> {
     let player = state.get_player(pc)?;
-    for item in state.entity_map.editor.changes.achievements.values() {
-        item.send(player, client, false)?;
+    let changes = &state.entity_map.editor.changes;
+    for item in changes.achievements.values() {
+        item.send(player, client, item.counter(changes), false)?;
     }
     Ok(())
 }
@@ -103,27 +142,54 @@ pub(super) fn edit(
     let item = req
         .achievement
         .ok_or_else(|| invalid("Missing achievement"))?;
-    let editor = &state.entity_map.editor;
-    if let Some(saved) = editor.changes.achievements.get(&item.key) {
-        if *saved != item {
-            return Err(invalid("An achievement with this ID already exists"));
+    let changes = &state.entity_map.editor.changes;
+    let saved = changes.achievements.get(&item.key);
+    let deleting = req.action == "deleteAchievement";
+    if let Some(saved) = saved {
+        if req.action != "updateAchievement" && *saved != item {
+            return Err(invalid("An achievement with this ID already exists or has changed"));
         }
         if req.action == "resetAchievement" {
-            state.get_player_mut(pc)?.achievements.0.remove(&item.key);
+            let key = item.counter(changes).to_owned();
+            state.get_player_mut(pc)?.achievements.0.remove(&key);
+            return item.send(state.get_player(pc)?, client, &key, false);
         }
-        return item.send(state.get_player(pc)?, client, false);
-    }
-    if req.action == "resetAchievement" {
+        if !deleting && *saved == item {
+            return item.send(state.get_player(pc)?, client, item.counter(changes), false);
+        }
+    } else if req.action != "achievement" {
         return Err(invalid("Unknown achievement"));
     }
-    item.validate()?;
-    let mut next = editor.changes.clone();
-    next.achievements.insert(item.key.clone(), item.clone());
-    state.entity_map.editor.save(next)?;
+
+    let mut next = changes.clone();
+    if deleting {
+        next.achievements.remove(&item.key);
+    } else {
+        item.validate()?;
+        next.achievements.insert(item.key.clone(), item.clone());
+    }
+    if deleting || saved.is_some_and(|old| old.npc != item.npc || old.defeat != item.defeat) {
+        next.achievement_counters.insert(item.key.clone(), uuid::Uuid::new_v4().simple().to_string());
+    }
+    let mut recipients = Vec::new();
     for id in state.entity_map.get_player_ids() {
         let player = state.get_player(id)?;
+        let visible = !deleting && item.visible(player, &next);
+        if visible || saved.is_some_and(|old| old.visible(player, changes)) {
+            recipients.push((id, visible));
+        }
+    }
+    state.entity_map.editor.save(next)?;
+    for (id, visible) in recipients {
+        let player = state.get_player(id)?;
         if let Some(peer) = player.get_client() {
-            item.send(player, &peer, false)?;
+            if visible {
+                item.send(player, &peer, item.counter(&state.entity_map.editor.changes), false)?;
+            } else {
+                peer.send_payload(encode(P_FE2CL_ACHIEVEMENT, &json!({
+                    "achievement": {"key": item.key}, "deleted": true
+                }))?);
+            }
         }
     }
     Ok(())
@@ -143,17 +209,22 @@ pub(crate) fn record(state: &mut ShardServerState, pc: i32, npc: i32, defeat: bo
     if items.is_empty() {
         return;
     }
-    let Ok(player) = state.get_player_mut(pc) else {
-        return;
-    };
     for item in items {
-        let count = player.achievements.0.entry(item.key.clone()).or_default();
-        if item.satisfied(*count) {
+        let key = item.counter(&state.entity_map.editor.changes).to_owned();
+        let Ok(player) = state.get_player_mut(pc) else { return };
+        let (count, _) = player.achievements.read(&key);
+        if item.unlocked(count) {
             continue;
         }
-        *count = count.saturating_add(1);
+        let count = count.saturating_add(1);
+        let value = if item.satisfied(count) {
+            Counter::Earned { count, at: crate::util::get_timestamp_sec(std::time::SystemTime::now()) }
+        } else {
+            Counter::Count(count)
+        };
+        player.achievements.0.insert(key.clone(), value);
         if let Some(client) = player.get_client() {
-            crate::error::log_if_failed(item.send(player, &client, true));
+            crate::error::log_if_failed(item.send(player, &client, &key, true));
         }
     }
 }
@@ -161,6 +232,19 @@ pub(crate) fn record(state: &mut ShardServerState, pc: i32, npc: i32, defeat: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_progress_keeps_counts_without_inventing_dates() {
+        let mut progress = Progress::default();
+        progress.restore(r#"{"previous":3,"dated":{"count":5,"at":1798886000}}"#.into()).unwrap();
+        assert_eq!(progress.read("previous"), (3, 0));
+        assert_eq!(progress.read("dated"), (5, 1798886000));
+        let mut loaded = Progress::default();
+        loaded.restore(progress.saved()).unwrap();
+        assert_eq!(loaded.read("previous"), (3, 0));
+        assert_eq!(loaded.read("dated"), (5, 1798886000));
+    }
+
     #[test]
     fn comparisons_only_run_after_matching_events() {
         let mut item = Definition {
@@ -168,6 +252,7 @@ mod tests {
             title: String::new(),
             description: String::new(),
             secret: false,
+            secret_description: false,
             icon: 0,
             defeat: true,
             npc: 253,
@@ -180,6 +265,8 @@ mod tests {
         item.comparison = 0;
         assert!(item.satisfied(2));
         assert!(!item.satisfied(1));
+        assert!(!item.satisfied(3));
+        assert!(item.unlocked(3), "lowering a threshold must not make it unreachable");
         item.comparison = 1;
         assert!(!item.satisfied(2));
         assert!(item.satisfied(3));

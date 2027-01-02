@@ -29,16 +29,21 @@ impl NpcSpeech {
                 .unwrap_or_else(|| serde_json::json!({})),
         )
         .map_err(|e| e.to_string())?;
-        if speech.click.len() > 128 || speech.background.len() > 128 {
+        speech.validate()?;
+        Ok(speech)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.click.len() > 128 || self.background.len() > 128 {
             return Err("At most 128 lines per NPC speech list".into());
         }
-        for list in [&speech.click, &speech.background] {
+        for list in [&self.click, &self.background] {
             let mut ids = std::collections::BTreeSet::new();
             if list.iter().any(|line| !ids.insert(line.id)) {
                 return Err("Speech IDs must be distinct within each list".into());
             }
         }
-        for line in speech.click.iter().chain(&speech.background) {
+        for line in self.click.iter().chain(&self.background) {
             if line.id <= 0
                 || line.en.len() > 65535
                 || line.ru.len() > 65535
@@ -61,6 +66,6 @@ impl NpcSpeech {
             }
             line.conditions.validate()?;
         }
-        Ok(speech)
+        Ok(())
     }
 }

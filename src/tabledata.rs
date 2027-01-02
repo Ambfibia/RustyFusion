@@ -1,6 +1,21 @@
 #![allow(non_snake_case)]
 #![allow(dead_code)]
 
+mod actors;
+
+#[cfg(test)]
+pub(crate) fn copy_test_actors(root: &std::path::Path) {
+    let dest = root.join("actors");
+    std::fs::create_dir(&dest).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tabledata/actors");
+    for file in std::fs::read_dir(source).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), dest.join(file.file_name())).unwrap();
+        }
+    }
+}
+
 use rand::{rngs::ThreadRng, seq::IteratorRandom, thread_rng, Rng};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{Map, Value};
@@ -17,7 +32,7 @@ use crate::{
     entity::{npc_id::{SpawnId, MEMBERS}, Egg, EntityID, NPC},
     enums::*,
     error::{log, log_error, log_if_failed, FFError, FFResult, Severity},
-    item::{CrocPotData, Item, ItemStats, Reward, VendorData, VendorItem},
+    item::{CrocPotData, Item, ItemStats, Reward, VendorData},
     mission::{MissionDefinition, TaskDefinition},
     nano::{NanoStats, NanoTuning},
     path::{Path, PathPoint},
@@ -47,13 +62,20 @@ struct XDTData {
 impl XDTData {
     fn load() -> Result<Self, String> {
         let root = load_json("xdt.json")?;
+        if root.contains_key("m_pNpcTable") || root.contains_key("m_pVendorTable") {
+            return Err("Found legacy NPC or vendor tables in xdt.json. Update tabledata with its actors directory.".into());
+        }
+        let folder = std::path::Path::new(&config_get().general.table_data_path.get()).join("actors");
+        let npc_data = actors::load_types(&folder)?;
+        let npc_groups = actors::load_groups(&folder, &npc_data)?;
+        let economy = crate::economy::load(&root)?;
+        let item_data = load_item_data(&root).map_err(|e| format!("Error loading item data: {e}"))?;
+        let vendor_data = actors::load_vendors(&folder, &npc_data, &item_data, &economy)?;
         Ok(Self {
             egg_catalog: crate::tabledata_contracts::egg_tips::EggTipsCatalog::from_server_root(&root)?,
-            economy: crate::economy::load(&root)?,
-            vendor_data: load_vendor_data(&root)
-                .map_err(|e| format!("Error loading vendor data: {}", e))?,
-            item_data: load_item_data(&root)
-                .map_err(|e| format!("Error loading item data: {}", e))?,
+            economy,
+            vendor_data,
+            item_data,
             crocpot_data: load_crocpot_data(&root)
                 .map_err(|e| format!("Error loading crocpot data: {}", e))?,
             transportation_data: load_transportation_data(&root)
@@ -70,14 +92,8 @@ impl XDTData {
                 .map_err(|e| format!("Error loading respawn data: {}", e))?,
             player_data: load_player_data(&root)
                 .map_err(|e| format!("Error loading player data: {}", e))?,
-            npc_groups: get_array(get_object(&root, "m_pNpcTable")?, "m_pNpcGroupData")?
-                .iter()
-                .map(|row| (1..=5).filter_map(|i| {
-                    let ty = i32::try_from(row.get(format!("iMember{i}"))?.as_i64()?).ok()?;
-                    (ty > 0).then_some(ty)
-                }).collect())
-                .collect(),
-            npc_data: load_npc_data(&root).map_err(|e| format!("Error loading NPC data: {}", e))?,
+            npc_groups,
+            npc_data,
         })
         .and_then(|data| {
             validate_nano_skills(&data.nano_data, &data.skill_data)
@@ -289,6 +305,7 @@ struct NPCData {
 }
 
 pub struct EggStats {
+    pub treasure_only: bool,
     pub nano_potions: u32,
     pub weapon_boosts: u32,
     pub crate_id: Option<i16>,
@@ -507,6 +524,7 @@ impl TableData {
             if egg.effect_id != 0 && data.get_skill(egg.effect_id as i16).is_err() { return Err(format!("Egg {} has unknown effect {}", egg.id, egg.effect_id)); }
             if egg.drop_crate_id != 0 && !data.xdt_data.item_data.contains_key(&(egg.drop_crate_id, ItemType::Chest)) { return Err(format!("Egg {} has unknown crate {}", egg.id, egg.drop_crate_id)); }
             data.egg_data.egg_stats.insert(egg.id, EggStats {
+                treasure_only: !egg.visible,
                 crate_id: (egg.drop_crate_id != 0).then_some(egg.drop_crate_id),
                 effect_id: (egg.effect_id != 0).then_some(egg.effect_id),
                 effect_duration: Duration::from_secs(u64::from(egg.duration)),
@@ -663,6 +681,15 @@ impl TableData {
                 Severity::Warning,
                 format!("Nano tuning with tuning id {} doesn't exist", tuning_id),
             ))
+    }
+
+    /// Sample a real Nano, then one of its authored powers. The book can have gaps.
+    pub(crate) fn random_nano_power(&self, except: i16) -> Option<(i16, i16)> {
+        let mut rng = thread_rng();
+        let (&id, stats) = self.xdt_data.nano_data.nano_stats.iter()
+            .filter(|&(&id, _)| id != except)
+            .choose(&mut rng)?;
+        Some((id, stats.skills[rng.gen_range(0..stats.skills.len())]))
     }
 
     pub fn get_skill(&self, skill_id: i16) -> FFResult<&Skill> {
@@ -1544,65 +1571,6 @@ fn load_item_data(
     Ok(map)
 }
 
-fn load_vendor_data(root: &Map<String, Value>) -> Result<HashMap<i32, VendorData>, String> {
-    const VENDOR_TABLE_KEY: &str = "m_pVendorTable";
-    const VENDOR_TABLE_ITEM_DATA_KEY: &str = "m_pItemData";
-
-    #[derive(Deserialize)]
-    struct VendorDataEntry {
-        m_iNpcNumber: i32,
-        m_iSortNumber: i32,
-        m_iItemType: i16,
-        m_iitemID: i16,
-        m_iSellCost: i32,
-    }
-
-    let vendor_table = get_object(root, VENDOR_TABLE_KEY)?;
-    let item_data = get_array(vendor_table, VENDOR_TABLE_ITEM_DATA_KEY)?;
-
-    let mut vendor_data = HashMap::new();
-    for v in item_data {
-        let vendor_data_entry: VendorDataEntry = serde_json::from_value(v.clone())
-            .map_err(|e| format!("Malformed vendor data entry: {} {}", e, v))?;
-        let key = vendor_data_entry.m_iNpcNumber;
-        let vendor_data_entry = VendorItem {
-            native: None,
-            sort_number: vendor_data_entry.m_iSortNumber,
-            ty: vendor_data_entry
-                .m_iItemType
-                .try_into()
-                .map_err(|e: FFError| e.get_msg().to_string())?,
-            id: vendor_data_entry.m_iitemID,
-        };
-
-        let vendor = vendor_data.entry(key).or_insert_with(|| VendorData::new(key));
-        // The 0104 vehicle catalogs repeat pages with overlapping stock. Keep
-        // the first sort index for each product. Native offers can have conditions.
-        if !vendor.has_item(vendor_data_entry.id, vendor_data_entry.ty) {
-            vendor.insert(vendor_data_entry);
-        }
-    }
-    for listing in crate::economy::load(root)?.vendors {
-        let mut vendor=VendorData::new(listing.id);
-        for (sort,rule) in listing.items.into_iter().enumerate(){
-            vendor.insert(VendorItem {sort_number:sort as i32,ty:rule.item_type.try_into().map_err(|e:FFError|e.get_msg().to_owned())?,id:rule.item_id,native:Some(rule)});
-        }
-        vendor_data.insert(listing.id,vendor);
-    }
-    // Early-world guide shops have no 0104 VendorTable rows. Their paired
-    // later-world shops carry the same guide-specific catalog; preserve the
-    // early NPC type as the wire vendor ID and in every returned listing.
-    for (early, later) in [(643, 644), (645, 646), (647, 648), (649, 650)] {
-        if !vendor_data.contains_key(&early) {
-            if let Some(source) = vendor_data.get(&later) {
-                let catalog = source.with_vendor_id(early);
-                vendor_data.insert(early, catalog);
-            }
-        }
-    }
-    Ok(vendor_data)
-}
-
 fn load_crocpot_data(root: &Map<String, Value>) -> Result<HashMap<i16, CrocPotData>, String> {
     const CROCPOT_TABLE_KEY: &str = "m_pCombiningTable";
     const CROCPOT_TABLE_CROCPOT_DATA_KEY: &str = "m_pCombiningData";
@@ -2460,135 +2428,6 @@ fn load_player_data(root: &Map<String, Value>) -> Result<HashMap<i16, PlayerData
     Ok(player_data_table)
 }
 
-fn load_npc_data(root: &Map<String, Value>) -> Result<HashMap<i32, NPCData>, String> {
-    const NPC_TABLE_KEY: &str = "m_pNpcTable";
-    const NPC_TABLE_NPC_DATA_KEY: &str = "m_pNpcData";
-    const NPC_TABLE_NPC_STRINGS_KEY: &str = "m_pNpcStringData";
-
-    #[derive(Deserialize)]
-    struct NPCStatsEntry {
-        m_iNpcType: i32,
-        m_iNpcNumber: i32,
-        m_iNpcName: i32,
-        m_iTeam: i32,
-        m_iNpcLevel: i16,
-        m_iHP: u32,
-        m_iPower: i32,
-        m_iProtection: i32,
-        m_iNpcStyle: i32,
-        m_iRadius: u32,
-        m_iHeight: u32,
-        m_iWalkSpeed: i32,
-        m_iRunSpeed: i32,
-        m_iSightRange: u32,
-        m_iIdleRange: u32,
-        m_iCombatRange: u32,
-        m_iAtkRange: u32,
-        m_iRegenTime: u64,
-        m_iDelayTime: u64,
-        m_iAiType: u8,
-        m_iBarkerType: usize,
-        #[serde(default)]
-        m_iActiveSkill1: i16,
-        #[serde(default)]
-        m_iActiveSkill1Prob: i32,
-        #[serde(default)]
-        m_iCorruptionType: i16,
-        #[serde(default)]
-        m_iCorruptionTypeProb: i32,
-        #[serde(default)]
-        m_iMegaType: i16,
-        #[serde(default)]
-        m_iMegaTypeProb: i32,
-    }
-
-    #[derive(Deserialize)]
-    struct NPCStringsEntry {
-        m_strName: String,
-    }
-
-    let table = get_object(root, NPC_TABLE_KEY)?;
-    let npc_data = get_array(table, NPC_TABLE_NPC_DATA_KEY)?;
-    let npc_strings = get_array(table, NPC_TABLE_NPC_STRINGS_KEY)?;
-    let mut npc_data_table = HashMap::new();
-    for v in npc_data {
-        let entry: NPCStatsEntry = serde_json::from_value(v.clone())
-            .map_err(|e| format!("Malformed NPC data entry: {} {}", e, v))?;
-        let key = entry.m_iNpcNumber;
-        let npc_stats = NPCStats {
-            service_category: entry.m_iNpcType,
-            team: entry
-                .m_iTeam
-                .try_into()
-                .map_err(|e: FFError| e.get_msg().to_string())?,
-            level: entry.m_iNpcLevel,
-            max_hp: entry.m_iHP,
-            power: entry.m_iPower,
-            defense: entry.m_iProtection,
-            radius: entry.m_iRadius,
-            height: entry.m_iHeight,
-            walk_speed: entry.m_iWalkSpeed,
-            run_speed: entry.m_iRunSpeed,
-            sight_range: entry.m_iSightRange,
-            style: entry
-                .m_iNpcStyle
-                .try_into()
-                .map_err(|e: FFError| e.get_msg().to_string())?,
-            idle_range: entry.m_iIdleRange,
-            combat_range: entry.m_iCombatRange,
-            attack_range: entry.m_iAtkRange,
-            regen_time: entry.m_iRegenTime,
-            delay_time: entry.m_iDelayTime,
-            ai_type: entry.m_iAiType,
-            bark_type: match entry.m_iBarkerType {
-                0 => None,
-                x => Some(x),
-            },
-            active_skill: (entry.m_iActiveSkill1 > 0 && entry.m_iActiveSkill1Prob > 0).then_some(NpcCorruption {
-                skill_id: entry.m_iActiveSkill1, prob: entry.m_iActiveSkill1Prob,
-            }),
-            corruption: (entry.m_iCorruptionType > 0 && entry.m_iCorruptionTypeProb > 0).then_some(
-                NpcCorruption {
-                    skill_id: entry.m_iCorruptionType,
-                    prob: entry.m_iCorruptionTypeProb,
-                },
-            ),
-            eruption: (entry.m_iMegaType > 0 && entry.m_iMegaTypeProb > 0).then_some(
-                NpcCorruption { skill_id: entry.m_iMegaType, prob: entry.m_iMegaTypeProb },
-            ),
-        };
-
-        let npc_strings = npc_strings.get(entry.m_iNpcName as usize).ok_or(format!(
-            "NPC string for ID {} doesn't exist",
-            entry.m_iNpcName
-        ))?;
-
-        let npc_string_entry: NPCStringsEntry = serde_json::from_value(npc_strings.clone())
-            .map_err(|e| format!("Malformed NPC string entry: {} {}", e, npc_strings))?;
-
-        let mut ids=Vec::new();
-        if let Some(id)=v["m_iBarkerNumber"].as_i64().filter(|id|*id>0){ids.push(id);}
-        if let Some(values)=v.get("_ffoneBarkerSets") {for value in values.as_array().ok_or("Barker sets must be a list")? {let id=value.as_i64().filter(|id|*id>0&&*id<=i64::from(i32::MAX/4)).ok_or("Invalid barker set ID")?;if !ids.contains(&id){ids.push(id);}}}
-        let mut ambient=Vec::new();
-        for id in ids {
-            let row=table.get("m_pNpcBarkerData").and_then(Value::as_array).and_then(|rows|rows.get(id as usize)).ok_or_else(||format!("NPC {key} references missing barker set {id}"))?;
-            let conditions:crate::barker::BarkerConditions=serde_json::from_value(row.clone()).map_err(|e|e.to_string())?;conditions.validate()?;
-            let lines=["m_strName","m_strComment","m_strComment1","m_strComment2"].map(|field|row[field].as_str().unwrap_or_default().to_owned());
-            ambient.push(crate::barker::AmbientBarker {set:id as i32,lines,conditions});
-        }
-        let npc_data = NPCData {ambient,speech:crate::tabledata_contracts::npc_speech::NpcSpeech::from_row(v)?,
-            stats: npc_stats,
-            name: npc_string_entry.m_strName,
-        };
-
-        if npc_data_table.insert(key, npc_data).is_some() {
-            return Err(format!("Duplicate NPC type {}", key));
-        }
-    }
-
-    Ok(npc_data_table)
-}
-
 // Match OpenFusion's conversion of JSON spawn coordinates to integer positions.
 fn deserialize_spawn_integer<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -2859,6 +2698,7 @@ fn load_egg_data() -> Result<EggData, String> {
                 .map_err(|e| format!("Malformed egg stats entry: {} {}", e, v))?;
             let key = egg_stats_entry.Id;
             let egg_stats_entry = EggStats {
+                treasure_only: false,
                 nano_potions: 0,
                 weapon_boosts: 0,
                 crate_id: match egg_stats_entry.DropCrateId {
@@ -3641,10 +3481,23 @@ mod tests {
     }
 
     #[test]
+    fn actor_profiles_keep_team_overrides_and_individual_combat_volumes() {
+        let data = tdata_init().unwrap();
+        let belladonna = data.get_npc_stats(3336).unwrap();
+        assert_eq!(belladonna.service_category, 25);
+        assert_eq!(belladonna.team, CombatantTeam::Mob);
+        assert_eq!(belladonna.idle_range, 0);
+        for (id, height, radius) in [(3340, 200, 150), (3364, 500, 300)] {
+            let actor = data.get_npc_stats(id).unwrap();
+            assert_eq!((actor.height, actor.radius), (height, radius));
+            assert_eq!((actor.delay_time, actor.idle_range, actor.run_speed), (12, 1000, 500));
+        }
+    }
+
+    #[test]
     fn bundled_tabledata_loads_academy_soulo_shell() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tabledata/xdt.json");
-        let root: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let npcs = load_npc_data(root.as_object().unwrap()).unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tabledata/actors");
+        let npcs = actors::load_types(&path).unwrap();
         let shell = &npcs[&3622];
         assert_eq!(shell.name, "Soulo Shell");
         assert_eq!(shell.stats.level, 1);
@@ -3672,15 +3525,7 @@ mod tests {
 
     #[test]
     fn early_guide_shops_receive_only_their_paired_stock() {
-        let root = serde_json::json!({
-            "m_pVendorTable": { "m_pItemData": [
-                {"m_iNpcNumber": 644, "m_iSortNumber": 0, "m_iItemType": 0, "m_iitemID": 419, "m_iSellCost": 0},
-                {"m_iNpcNumber": 646, "m_iSortNumber": 0, "m_iItemType": 0, "m_iitemID": 222, "m_iSellCost": 0},
-                {"m_iNpcNumber": 648, "m_iSortNumber": 0, "m_iItemType": 0, "m_iitemID": 346, "m_iSellCost": 0},
-                {"m_iNpcNumber": 650, "m_iSortNumber": 0, "m_iItemType": 0, "m_iitemID": 433, "m_iSellCost": 0}
-            ]}
-        });
-        let vendors = load_vendor_data(root.as_object().unwrap()).unwrap();
+        let vendors = &tdata_init().unwrap().xdt_data.vendor_data;
         for (early, later, item) in [(643, 644, 419), (645, 646, 222), (647, 648, 346), (649, 650, 433)] {
             assert!(vendors[&early].has_item(item, ItemType::Hand));
             assert!(vendors[&later].has_item(item, ItemType::Hand));
@@ -4094,11 +3939,14 @@ mod tests {
         tdata.get_nano_stats(41).unwrap(); // Flapjack
         assert_eq!(tdata.get_nano_stats(42).unwrap().skills, [13, 4, 22]); // Johnny Bravo
         tdata.get_nano_stats(62).unwrap(); // Van Kleiss
-        for id in 1..=68 { tdata.get_nano_stats(id).unwrap(); }
-        assert_eq!(tdata.get_nano_book_size(), 69);
+        for id in 1..=69 { tdata.get_nano_stats(id).unwrap(); }
+        assert_eq!(tdata.get_nano_book_size(), 70);
+        let blue = tdata.get_nano_stats(69).unwrap();
+        assert_eq!(blue.tunes, [294, 295, 296]);
+        assert_eq!(blue.skills, [288, 289, 290]);
 
         // tune numbers are unique, so rows past 110 no longer collapse onto tune 1
-        for tune in 111..=293 {
+        for tune in 111..=296 {
             tdata.get_nano_tuning(tune).unwrap();
         }
         assert_eq!(tdata.get_nano_tuning(1).unwrap().skill_id, 1);

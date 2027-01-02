@@ -29,6 +29,7 @@ fn mission_stage_branch_routes_are_private_and_resettable() {
         .join("target/mission-stage-tests")
         .join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir_all(&root).unwrap();
+    crate::tabledata::copy_test_actors(&root);
     for name in [
         "xdt.json",
         "worldnames.json",
@@ -43,13 +44,15 @@ fn mission_stage_branch_routes_are_private_and_resettable() {
     }
     let mut doc: Value =
         serde_json::from_slice(&std::fs::read(root.join("xdt.json")).unwrap()).unwrap();
-    let speaker = doc["m_pNpcTable"]["m_pNpcData"]
-        .as_array_mut()
-        .unwrap()
+    let types = root.join("actors/types.jsonl");
+    let mut actors: Vec<Value> = std::fs::read_to_string(&types).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    let speaker = actors
         .iter_mut()
-        .find(|npc| npc["m_iNpcNumber"] == 870)
+        .find(|npc| npc["id"] == 870)
         .unwrap();
     speaker["_ffoneNpcSpeech"] = json!({"use_click":true,"use_background":true,"click":[{"id":1000777,"en":"Native click","ru":"При нажатии","conditions":{"inventory":{"min_taros":50}}}],"background":[{"id":1000778,"en":"Native background","ru":"Фоновая","conditions":{"min_level":2}}]});
+    std::fs::write(types, actors.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
     let npc_doc: Value =
         serde_json::from_slice(&std::fs::read(root.join("NPCs.json")).unwrap()).unwrap();
     let mut ids: Vec<_> = npc_doc["NPCs"]
@@ -187,6 +190,7 @@ fn mission_stage_branch_routes_are_private_and_resettable() {
         .env(ENV, &root)
         .output()
         .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
     assert!(
         output.status.success(),
         "{}\n{}",

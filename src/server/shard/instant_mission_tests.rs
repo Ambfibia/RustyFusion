@@ -31,6 +31,7 @@ fn one_click_hand_in_is_atomic_and_replay_safe() {
         .join("target/instant-tests")
         .join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir_all(&root).unwrap();
+    crate::tabledata::copy_test_actors(&root);
     for name in [
         "xdt.json",
         "worldnames.json",
@@ -137,6 +138,7 @@ fn one_click_hand_in_is_atomic_and_replay_safe() {
         .env(CHILD, &root)
         .output()
         .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
     assert!(
         result.status.success(),
         "{}\n{}",

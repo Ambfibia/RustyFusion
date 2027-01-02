@@ -56,6 +56,12 @@ pub fn shiny_pickup(
         let egg_instance = egg.get_instance_id();
         let summoned = egg.is_summoned();
         let stats = tdata_get().get_egg_stats(egg_type)?;
+        if stats.treasure_only && egg_type != WHITE_COCO_EGG && !player.has_treasure_detector() {
+            return Err(FFError::build(
+                Severity::Warning,
+                "Hidden E.G.G. requires a treasure detector".into(),
+            ));
+        }
         let crate_id = stats.crate_id;
         let effect_id = stats.effect_id;
         let effect_duration = stats.effect_duration;

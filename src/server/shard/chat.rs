@@ -496,8 +496,9 @@ mod commands {
 
     fn init_commands() -> HashMap<&'static str, Command> {
         #[rustfmt::skip]
-        let commands: [(&'static str, &'static str, CommandHandler); 23] = [
-            ("timescale", "Set game minutes per real second", cmd_timescale),
+        let commands: [(&'static str, &'static str, CommandHandler); 24] = [
+            ("time", "Set world time (HHMM)", cmd_clock),
+            ("timescale", "Set game minutes per real second or default", cmd_clock),
             ("about", "Show information about the server", cmd_about),
             ("level", "Change your character's level", cmd_level),
             ("levelx", "Change your character's level", cmd_level), // for Academy
@@ -597,7 +598,7 @@ mod commands {
     // OpenFusion registers /level, /levelx and /whois for accountLevel <= 50.
     const NO_ACCESS: &str = "You don't have access to that command!";
 
-    fn cmd_timescale<'a>(
+    fn cmd_clock<'a>(
         tokens: Vec<&'a str>,
         clients: &'a ClientMap<'a>,
         state: &'a mut ShardServerState,
@@ -607,19 +608,42 @@ mod commands {
             if state.get_player(client.get_player_id()?)?.perms as u32 > CN_ACCOUNT_LEVEL__DEVELOPER {
                 return send_system_message(client, NO_ACCESS);
             }
-            let rate = tokens.get(1).and_then(|v| v.replace(',', ".").parse::<f32>().ok());
-            let Some(minutes_per_second) = rate.filter(|v| tokens.len() == 2 && v.is_finite() && *v >= 0.0) else {
-                return send_system_message(client, "Usage: /timescale <minutes per second, >= 0>");
-            };
             let now = std::time::Instant::now();
-            state.entity_map.set_world_rate(now, minutes_per_second);
+            let reply = match tokens.as_slice() {
+                ["time", time] if time.len() == 4 && time.bytes().all(|b| b.is_ascii_digit()) => {
+                    let hhmm = time.parse::<i32>().unwrap();
+                    let (hour, minute) = (hhmm / 100, hhmm % 100);
+                    if hour >= 24 || minute >= 60 {
+                        return send_system_message(client, "Usage: /time <HHMM>");
+                    }
+                    state.entity_map.set_world_time(now, (hour * 60 + minute) * 5_000);
+                    format!("World time: {hour:02}:{minute:02}")
+                }
+                ["time", ..] => return send_system_message(client, "Usage: /time <HHMM>"),
+                ["timescale", arg] if arg.eq_ignore_ascii_case("default") => {
+                    state.entity_map.set_world_rate(now, None);
+                    "World time: automatic".to_string()
+                }
+                _ => {
+                    let rate = tokens.get(1).and_then(|v| v.replace(',', ".").parse::<f32>().ok());
+                    let Some(rate) = rate.filter(|v| tokens.len() == 2 && v.is_finite() && *v >= 0.0) else {
+                        return send_system_message(client, "Usage: /timescale <minutes per second, >= 0 | default>");
+                    };
+                    state.entity_map.set_world_rate(now, Some(rate));
+                    format!("World time: {rate} min/s")
+                }
+            };
             let elapsed_ms = state.entity_map.world_time_ms(now);
             for id in state.entity_map.get_player_ids() {
                 if let Some(peer) = state.get_player(id)?.get_client() {
-                    peer.send_packet(P_FE2CL_WORLD_RATE, &WorldRate { elapsed_ms, minutes_per_second });
+                    if let Some(minutes_per_second) = state.entity_map.world_rate {
+                        peer.send_packet(P_FE2CL_WORLD_RATE, &WorldRate { elapsed_ms, minutes_per_second });
+                    } else {
+                        peer.send_packet(P_FE2CL_WORLD_TIME, &sP_FE2CL_WORLD_TIME { elapsed_ms });
+                    }
                 }
             }
-            send_system_message(client, &format!("World time: {minutes_per_second} min/s"))
+            send_system_message(client, &reply)
         })
     }
 
