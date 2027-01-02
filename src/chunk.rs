@@ -156,21 +156,31 @@ impl EntityMap {
             return ((f64::from(self.world_phase) + elapsed as f64 * speed) % UNITS_PER_DAY as f64) as i32;
         }
 
-        // The shard starts at noon. Count from 06:00 so the night spans midnight uninterrupted.
-        let cycle_ms = (elapsed + (12 * 60 - DAY_START) * DAY_MS_PER_MINUTE) % CYCLE_MS;
-        let phase = if cycle_ms < DAY_MS {
-            DAY_START * UNITS_PER_MINUTE + cycle_ms * UNITS_PER_MINUTE / DAY_MS_PER_MINUTE
+        // Count from dawn so the night spans midnight. Keep fractional milliseconds
+        // when returning from a manual rate in the middle of a minute.
+        let start = DAY_START * UNITS_PER_MINUTE;
+        let day = (NIGHT_START - DAY_START) * UNITS_PER_MINUTE;
+        let offset = (self.world_phase as u128 + UNITS_PER_DAY - start) % UNITS_PER_DAY;
+        let anchor = offset.min(day) * DAY_MS_PER_MINUTE
+            + offset.saturating_sub(day) * NIGHT_MS_PER_MINUTE;
+        let cycle = (elapsed * UNITS_PER_MINUTE + anchor) % (CYCLE_MS * UNITS_PER_MINUTE);
+        let phase = if cycle < DAY_MS * UNITS_PER_MINUTE {
+            start + cycle / DAY_MS_PER_MINUTE
         } else {
             NIGHT_START * UNITS_PER_MINUTE
-                + (cycle_ms - DAY_MS) * UNITS_PER_MINUTE / NIGHT_MS_PER_MINUTE
+                + (cycle - DAY_MS * UNITS_PER_MINUTE) / NIGHT_MS_PER_MINUTE
         };
         (phase % UNITS_PER_DAY) as i32
     }
 
-    pub(crate) fn set_world_rate(&mut self, now: Instant, rate: f32) {
-        self.world_phase = self.world_time_ms(now);
+    pub(crate) fn set_world_time(&mut self, now: Instant, phase: i32) {
+        self.world_phase = phase;
         self.world_started = now;
-        self.world_rate = Some(rate);
+    }
+
+    pub(crate) fn set_world_rate(&mut self, now: Instant, rate: Option<f32>) {
+        self.set_world_time(now, self.world_time_ms(now));
+        self.world_rate = rate;
     }
 
     pub fn get_entity<T: Entity + 'static>(&self, id: EntityID) -> Option<&T> {
@@ -939,7 +949,7 @@ impl Default for EntityMap {
         Self {
             editor: Default::default(),
             world_started: Instant::now(),
-            world_phase: 0,
+            world_phase: 12 * 60 * 5_000,
             world_rate: None,
             registry: HashMap::new(),
             tickable: HashSet::new(),
@@ -1470,11 +1480,18 @@ mod tests {
     fn world_time_changes_speed_without_jumping_and_can_pause() {
         let mut world = EntityMap::default();
         let at = world.world_started + std::time::Duration::from_secs(5);
-        world.set_world_rate(at, 2.5);
+        world.set_world_rate(at, Some(2.5));
         assert_eq!(world.world_time_ms(at), 3_700_000);
         let later = at + std::time::Duration::from_secs(2);
-        world.set_world_rate(later, 0.0);
+        world.set_world_rate(later, Some(0.0));
         assert_eq!(world.world_time_ms(later + std::time::Duration::from_secs(8)), 3_725_000);
+        world.set_world_time(later, 7_195_001);
+        world.set_world_rate(later, None);
+        assert_eq!(world.world_time_ms(later), 7_195_001);
+        assert_eq!(world.world_time_ms(later + std::time::Duration::from_millis(7500)), 1);
+        world.set_world_time(later, 6_599_999);
+        assert_eq!(world.world_time_ms(later), 6_599_999);
+        assert_eq!(world.world_time_ms(later + std::time::Duration::from_millis(7501)), 6_605_000);
     }
 
     #[test]

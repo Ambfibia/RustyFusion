@@ -734,6 +734,7 @@ pub enum PacketID {
     P_FE2CL_WORLD_TIME = 0x31000152,
     P_FE2CL_RADAR_TARGET = 0x31000153,
     P_FE2CL_FINDERS_SITE = 0x31000176,
+    P_FE2CL_UNSTABLE_NANO = 0x31000177,
     P_FE2CL_REP_NANO_PRESET_SUCC = 0x31000154,
     P_FE2CL_REP_NANO_PRESET_FAIL = 0x31000155,
     P_FE2CL_REP_NANO_CONVERT_SUCC = 0x31000156,
@@ -1455,6 +1456,20 @@ pub struct NanoConvertReply {
     pub style: i32,
 }
 impl FFPacket for NanoConvertReply {}
+
+/// Private active power state. Nano book entries always retain the original tune.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct UnstableNanoUpdate {
+    pub form: i32,
+    pub skill: i32,
+    pub style: i32,
+    pub player_hp: i32,
+    pub player_damage: i32,
+    pub enemy_hp: i32,
+    pub enemy_damage: i32,
+}
+impl FFPacket for UnstableNanoUpdate {}
 
 /// Streams the nano book to the client in chunks of 10. The client sizes its
 /// nano array from `bookSize`, which lets us exceed the 37 nanos the

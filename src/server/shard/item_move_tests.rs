@@ -568,6 +568,15 @@ fn finders_private_sites_manual_interest_and_cooldown() {
     assert_eq!({read(&packets, P_FE2CL_SHINY_ENTER).iShiny_ID}, manual);
     let blocked = read(&packets, P_FE2CL_FINDERS_SITE);
     assert!(pick(&mut state, 1, blocked.iShiny_ID).is_err());
+    // The old hidden green egg uses the same condition flag but requires
+    // a different detector. Knowing the interest ID cannot bypass that.
+    let secret = state.entity_map.gen_next_egg_id();
+    let egg = Egg::new(secret, 139, origin, InstanceID::default(), false);
+    let chunk = egg.get_chunk_coords();
+    let eid = state.entity_map.track(Box::new(egg), TickMode::Always);
+    state.entity_map.update(eid, Some(chunk), false);
+    assert!(pick(&mut state, 1, secret).is_err());
+    assert!(state.get_egg(secret).unwrap().is_live());
     floor(&mut state, 1, blocked.iShiny_ID, i32::MIN);
     Player::tick_finders(&mut state, 1, now);
     let offer = read(&drain(&mut owner), P_FE2CL_FINDERS_SITE);
@@ -608,6 +617,12 @@ fn finders_private_sites_manual_interest_and_cooldown() {
     pick(&mut state, 1, manual).unwrap();
     assert_eq!(state.get_player(1).unwrap().get_taros(), before + 450);
     assert!(!state.get_egg(manual).unwrap().is_live());
+    let pc = state.get_player_mut(1).unwrap();
+    pc.unlock_nano(9).unwrap().tune(Some(26));
+    pc.change_nano(1, Some(9)).unwrap();
+    assert!(pc.activate_nano(1).unwrap());
+    pick(&mut state, 1, secret).unwrap();
+    assert!(!state.get_egg(secret).unwrap().is_live());
 }
 
 #[test]

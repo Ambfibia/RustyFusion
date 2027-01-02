@@ -3,7 +3,7 @@ use serde::{Deserialize,Serialize};
 use crate::entity::{Player,Combatant};
 #[derive(Debug)]
 pub struct AmbientBarker {pub set:i32,pub lines:[String;4],pub conditions:BarkerConditions}
-#[derive(Debug,Default,Deserialize)]
+#[derive(Clone,Debug,Default,Deserialize)]
 #[serde(default)]
 pub struct BarkerConditions {
     #[serde(rename="_ffoneBarkerMinLevel")] min_level:i32,

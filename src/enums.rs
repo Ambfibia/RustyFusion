@@ -237,6 +237,8 @@ ffenum!(SkillType, i32, 37, {
     CorruptionAttackWin = 38,
     CorruptionAttackLose = 39,
     Dash = 40,
+    Shapeshift = 41,
+    WildOdds = 42,
 });
 
 // eSkillTargetType.cs

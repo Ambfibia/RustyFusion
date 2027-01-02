@@ -41,6 +41,8 @@ mod vouchers;
 pub(crate) use vouchers::TravelService;
 mod radar;
 mod finders;
+mod unstable;
+pub(crate) use unstable::DamageScale;
 #[cfg(test)]
 #[path = "player/mission_tests.rs"]
 mod mission_tests;
@@ -264,6 +266,7 @@ pub struct Nanocom {
     nano_inventory: HashMap<i16, Nano>,
     equipped_ids: [Option<i16>; SIZEOF_NANO_CARRY_SLOT as usize],
     active_slot: Option<usize>,
+    unstable: Option<unstable::Phase>,
 }
 impl Nanocom {
     pub fn as_bank(&self) -> [sNano; SIZEOF_NANO_BANK_SLOT as usize] {
@@ -317,6 +320,7 @@ impl Default for Nanocom {
             nano_inventory: HashMap::new(),
             equipped_ids: [None; SIZEOF_NANO_CARRY_SLOT as usize],
             active_slot: None,
+            unstable: None,
         }
     }
 }
@@ -825,6 +829,10 @@ impl Player {
                 format!("Invalid nano slot: {}", slot),
             ));
         }
+        // Remove the previous passive before replacing or emptying its slot.
+        if self.nano_data.active_slot == Some(slot) {
+            self.deactivate_nano();
+        }
         self.nano_data.equipped_ids[slot] = nano_id;
         Ok(())
     }
@@ -925,16 +933,14 @@ impl Player {
     }
 
     pub fn deactivate_nano(&mut self) {
-        if let Some(nano) = self.get_active_nano() {
-            if let Some(skill) = nano.get_skill() {
-                if skill.passive {
-                    if let Some(buff_id) = skill.get_buff_id() {
-                        self.remove_buff(buff_id, Some(BuffType::Nano));
-                    }
-                }
-            }
-        }
+        self.remove_nano_passive();
         self.nano_data.active_slot = None;
+    }
+
+    fn remove_nano_passive(&mut self) {
+        if let Some(buff) = self.active_nano_skill().filter(|s| s.passive).and_then(|s| s.get_buff_id()) {
+            self.remove_buff(buff, Some(BuffType::Nano));
+        }
     }
 
     pub fn item_skill_is_ready(&self, id: i16) -> bool {
@@ -1014,19 +1020,16 @@ impl Player {
         }
         self.deactivate_nano();
         self.set_active_nano_slot(Some(slot))?;
-        let mut buff_applied = false;
-        if let Some(skill) = self.get_active_nano().and_then(|n| n.get_skill()) {
-            if skill.passive {
-                if let Some(buff_id) = skill.get_buff_id() {
-                    let level = self.get_nano_skill_level();
-                    let buff = skill.make_buff_instance(BuffType::Nano, level).unwrap();
-                    let id = self.get_id();
-                    self.apply_buff(buff_id, buff, Some(id));
-                    buff_applied = true;
-                }
-            }
-        }
-        Ok(buff_applied)
+        self.roll_unstable(Instant::now());
+        Ok(self.apply_nano_passive())
+    }
+
+    fn apply_nano_passive(&mut self) -> bool {
+        let Some(skill) = self.active_nano_skill().filter(|skill| skill.passive) else { return false };
+        let Some(buff_id) = skill.get_buff_id() else { return false };
+        let buff = skill.make_buff_instance(BuffType::Nano, self.get_nano_skill_level()).unwrap();
+        self.apply_buff(buff_id, buff, Some(self.get_id()));
+        true
     }
 
     pub fn get_active_nano(&self) -> Option<&Nano> {
@@ -1281,7 +1284,7 @@ impl Player {
             iZ: pos.z,
             iAngle: self.rotation,
             ItemEquip: self.inventory.equipped.map(Option::<Item>::into_proto),
-            Nano: self.get_active_nano().map(Nano::presentation_entry).unwrap_or_default(),
+            Nano: self.visible_nano(),
             eRT: if self.skyway_ride.is_some() { RideType::Wyvern } else { RideType::None } as i32,
         }
     }
@@ -2351,8 +2354,9 @@ impl Player {
         }
 
         let level = self.get_nano_skill_level();
+        let skill = self.active_nano_skill();
         if let Some(nano) = self.get_active_nano_mut() {
-            changed |= nano.tick_wear(level);
+            changed |= nano.tick_wear(level, skill);
         }
 
         changed
@@ -2395,6 +2399,7 @@ impl Player {
         Self::tick_skyway_ride(state, pc_id, time);
 
         Self::tick_missions(state, pc_id, time);
+        Self::tick_unstable(state, pc_id, Instant::now());
 
         let mut pending_buff_effects = std::mem::take(&mut state.pending_buff_effects);
         let buff_updates = state
@@ -2493,7 +2498,7 @@ impl Combatant for Player {
     }
 
     fn get_style(&self) -> Option<CombatStyle> {
-        self.get_active_nano().map(|n| n.style().unwrap())
+        self.active_nano_style()
     }
 
     fn get_team(&self) -> CombatantTeam {
@@ -2584,6 +2589,11 @@ impl Combatant for Player {
 
         self.remove_buff(BuffID::Sleep, None);
         let init_hp = self.hp;
+        let damage = if matches!(source, Some(EntityID::NPC(_))) {
+            self.incoming_damage(damage)
+        } else {
+            damage
+        };
         self.hp = clamp_min(self.hp - damage.max(0), 0);
         init_hp - self.hp
     }

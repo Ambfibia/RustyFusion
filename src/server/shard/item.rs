@@ -998,10 +998,11 @@ fn use_gumball(
                 format!("No nano equipped in slot {}", nano_slot),
             )
         })?;
-    let nano_style = player
-        .get_nano(nano_id)
-        .ok_or_else(|| FFError::build(Severity::Warning, "Missing equipped Nano".into()))?
-        .style()?;
+    let nano_style = if player.get_active_nano_slot() == Some(nano_slot as usize) {
+        Combatant::get_style(player)
+    } else {
+        player.get_nano(nano_id).and_then(|nano| nano.style().ok())
+    }.ok_or_else(|| FFError::build(Severity::Warning, "Missing equipped Nano".into()))?;
     if required_style.is_some_and(|style| nano_style != style) {
         return Err(FFError::build(
             Severity::Warning,

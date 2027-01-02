@@ -156,6 +156,10 @@ struct Changes {
     dialogues: BTreeMap<i32, NpcDialogue>,
     #[serde(default)]
     achievements: BTreeMap<String, achievements::Definition>,
+    // Replace the counter identity only when the event being counted changes.
+    // Offline characters can still have the old counter in their saved data.
+    #[serde(default)]
+    achievement_counters: BTreeMap<String, String>,
     #[serde(default)]
     routes: BTreeMap<String, routes::Route>,
     #[serde(default)]
@@ -671,7 +675,7 @@ fn execute(
     if matches!(req.action.as_str(), "routes" | "saveRoute" | "renameRoute" | "playRoute") {
         return routes::execute(req, client, state);
     }
-    if matches!(req.action.as_str(), "achievement" | "resetAchievement") {
+    if matches!(req.action.as_str(), "achievement" | "resetAchievement" | "updateAchievement" | "deleteAchievement") {
         achievements::edit(state, pc, req, client)?;
         return Ok((result, false));
     }
@@ -961,6 +965,8 @@ mod tests {
             "assignRoute",
             "achievement",
             "resetAchievement",
+            "updateAchievement",
+            "deleteAchievement",
         ] {
             let pkt = encode(P_CL2FE_WORLD_EDIT, &json!({"action":action,"id":43})).unwrap();
             handle(pkt, client, &mut state).unwrap();
@@ -1250,6 +1256,63 @@ mod tests {
             }
         }
         assert_eq!(notifications, 1);
+    }
+
+    #[test]
+    fn achievement_edits_keep_progress_and_delete_persistently() {
+        let (mut state, clients, mut rx) = fixture();
+        let file = IsolatedFile::new();
+        restore_from(&mut state, file.0.clone());
+        let client = &clients[&1];
+        let mut item = json!({
+            "key": "565589c75b7b4ee1ae1ca7571d95be11", "title": "Talk",
+            "description": "Hidden text", "secretDescription": true, "icon": 0, "secret": false,
+            "defeat": false, "npc": 1982, "comparison": 0, "value": 2
+        });
+        let edit = |action: &str, data: &Value| request(json!({"action":action,"achievement":data}));
+        let mut read = || {
+            let ClientMessage::SendPacket(update) = rx.try_recv().unwrap() else { panic!() };
+            assert_eq!(update.id(), P_FE2CL_ACHIEVEMENT);
+            serde_json::from_slice::<Value>(&update.read_bytes()[4..]).unwrap()
+        };
+        assert!(execute(edit("updateAchievement", &item), client, &mut state).is_err());
+        execute(edit("achievement", &item), client, &mut state).unwrap();
+        assert_eq!(read()["achievement"]["description"], "Hidden text");
+        state.get_player_mut(1).unwrap().perms = 99;
+        achievements::record(&mut state, 1, 1982, false);
+        assert_eq!(read()["achievement"]["description"], "");
+        state.get_player_mut(1).unwrap().perms = 50;
+        let stale = item.clone();
+        item["title"] = json!("Edited title");
+        execute(edit("updateAchievement", &item), client, &mut state).unwrap();
+        let update = read();
+        assert_eq!(update["count"], 1);
+        assert_eq!(update["achievement"]["title"], "Edited title");
+        assert!(!update["notify"].as_bool().unwrap());
+        assert!(execute(edit("deleteAchievement", &stale), client, &mut state).is_err());
+        achievements::record(&mut state, 1, 1982, false);
+        let earned = read();
+        assert!(earned["unlockedAt"].as_u64().unwrap() > 0);
+        assert_eq!(earned["achievement"]["description"], "Hidden text");
+        let progress = state.get_player(1).unwrap().achievements.saved();
+        state.get_player_mut(1).unwrap().achievements.restore(progress).unwrap();
+        achievements::sync(&state, 1, client).unwrap();
+        assert_eq!(read()["unlockedAt"], earned["unlockedAt"]);
+        item["value"] = json!(10000);
+        assert!(execute(edit("updateAchievement", &item), client, &mut state).is_err());
+        item["value"] = json!(9999);
+        item["npc"] = json!(249);
+        item["defeat"] = json!(true);
+        execute(edit("updateAchievement", &item), client, &mut state).unwrap();
+        assert_eq!(read()["count"], 0);
+        execute(edit("deleteAchievement", &item), client, &mut state).unwrap();
+        let deleted = read();
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(deleted["achievement"]["key"], item["key"]);
+        assert!(execute(edit("deleteAchievement", &item), client, &mut state).is_err());
+        let (mut restored, _, _) = fixture();
+        restore_from(&mut restored, file.0.clone());
+        assert!(restored.entity_map.editor.changes.achievements.is_empty());
     }
 
     #[test]

@@ -320,9 +320,10 @@ fn counter_hit(pc_id: i32, npc_id: i32, state: &mut ShardServerState) -> FFResul
     };
     // the client drops nano results without a skill ID, so an untuned nano
     // has nothing to show the hit with
-    let Some(skill_id) = nano.selected_skill else {
+    let Some(skill_id) = player.active_nano_skill_id() else {
         return Ok(());
     };
+    let visible_id = player.visible_nano().iID;
     let nano_id = nano.get_id();
     let nano_stamina = nano.get_stamina();
     let level = player.get_nano_skill_level();
@@ -367,7 +368,7 @@ fn counter_hit(pc_id: i32, npc_id: i32, state: &mut ShardServerState) -> FFResul
         iArg2: header.iArg2,
         iArg3: header.iArg3,
         bNanoDeactive: header.bNanoDeactive,
-        iNanoID: header.iNanoID,
+        iNanoID: visible_id,
         iNanoStamina: header.iNanoStamina,
         eST: header.eST,
         iTargetCnt: header.iTargetCnt,

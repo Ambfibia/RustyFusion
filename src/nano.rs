@@ -103,7 +103,7 @@ impl Nano {
         true
     }
 
-    pub fn tick_wear(&mut self, level: usize) -> bool {
+    pub fn tick_wear(&mut self, level: usize, active_skill: Option<&Skill>) -> bool {
         const STAMINA_WEAR_INTERVAL: Duration = Duration::from_secs(2);
         const STAMINA_WEAR_BASE_RATE: f32 = 1.0;
         const STAMINA_WEAR_PASSIVE_FACTOR: f32 = 0.2;
@@ -117,7 +117,7 @@ impl Nano {
         }
 
         let mut wear_rate = STAMINA_WEAR_BASE_RATE;
-        if let Some(skill) = log_if_none!(self.get_skill()) {
+        if let Some(skill) = log_if_none!(active_skill) {
             if skill.passive {
                 let skill_wear_rate = skill.costs[level];
                 wear_rate += STAMINA_WEAR_PASSIVE_FACTOR * skill_wear_rate as f32;

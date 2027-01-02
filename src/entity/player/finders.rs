@@ -33,12 +33,17 @@ fn square(position: Position) -> (i32, i32) {
 }
 
 impl Player {
+    pub(crate) fn has_treasure_detector(&self) -> bool {
+        self.has_buff(BuffID::MiniMapTreasure, Some(BuffType::Nano))
+            && matches!(self.active_nano_skill_id(), Some(26 | 74 | 248))
+    }
+
     pub(crate) fn sees_white_eggs(&self) -> bool {
         // The Nano detector condition is shared with skills 26, 74 and 248.
         // The only egg granting this condition is type 68 (skill 40).
         self.has_buff(BuffID::MiniMapTreasure, Some(BuffType::Shiny))
             || (self.has_buff(BuffID::MiniMapTreasure, Some(BuffType::Nano))
-                && self.get_active_nano().and_then(|nano| nano.selected_skill) == Some(40))
+                && self.active_nano_skill_id() == Some(40))
     }
 
     pub(super) fn clear_finders_site(&mut self) {
@@ -74,17 +79,20 @@ impl Player {
                     && p != Position::default()
                     && !self.finders.rejected.contains(&p)
             });
-        // Prefer sites the compass can reveal on activation. Sparse squares
-        // may only have safe sites farther away.
+        // Try random ground near the player before settling for a landing
+        // outside compass range on a sparsely sampled square.
         let mut rng = rand::thread_rng();
-        candidates
+        let close = candidates
             .clone()
             .filter(|p| {
                 let distance = self.position.distance_to_weighted(p, (1., 1., 0.));
                 (250..=15_000).contains(&distance)
             })
-            .choose(&mut rng)
-            .or_else(|| candidates.choose(&mut rng))
+            .choose(&mut rng);
+        if close.is_some() || self.finders.rejected.len() < 3 {
+            return close;
+        }
+        candidates.choose(&mut rng)
     }
 
     fn refresh_white_eggs(state: &mut ShardServerState, pc_id: i32, active: bool) {
@@ -269,14 +277,44 @@ mod tests {
     #[test]
     fn finders_old_detectors_cannot_collect_white_eggs() {
         let mut pc = finder();
+        assert!(!pc.has_treasure_detector());
         pc.unlock_nano(9).unwrap().tune(Some(26));
         pc.change_nano(1, Some(9)).unwrap();
         assert!(pc.activate_nano(1).unwrap());
         assert!(pc.has_buff(BuffID::MiniMapTreasure, None));
+        assert!(pc.has_treasure_detector());
         assert!(!pc.sees_white_eggs());
         assert!(pc
             .collect_white_egg(EggPrize::Taros(250), Instant::now())
             .is_err());
+        assert!(pc.finders.ready_at.is_some());
+    }
+
+    #[test]
+    fn finders_egg_remains_visible_when_a_detector_is_summoned_after_pickup() {
+        use crate::skills::BuffUpdate;
+        let mut pc = finder();
+        pc.apply_buff(
+            BuffID::MiniMapTreasure,
+            BuffInstance::new(BuffType::Shiny, 1, None, None, Some(Duration::from_secs(60))),
+            Some(EntityID::Egg(68)),
+        );
+        pc.unlock_nano(9).unwrap().tune(Some(26));
+        pc.change_nano(1, Some(9)).unwrap();
+        assert!(pc.activate_nano(1).unwrap());
+        assert!(pc.sees_white_eggs() && pc.has_treasure_detector());
+        let updates = pc.buffs.tick(pc.get_id(), &mut Vec::new());
+        assert!(matches!(
+            updates.as_slice(),
+            [BuffUpdate::Added(BuffID::MiniMapTreasure, BuffType::Shiny, _)]
+        ));
+        pc.remove_buff(BuffID::MiniMapTreasure, Some(BuffType::Shiny));
+        assert!(!pc.sees_white_eggs() && pc.has_treasure_detector());
+        let updates = pc.buffs.tick(pc.get_id(), &mut Vec::new());
+        assert!(matches!(
+            updates.as_slice(),
+            [BuffUpdate::Changed(BuffID::MiniMapTreasure, BuffType::Nano, _)]
+        ));
         assert!(pc.finders.ready_at.is_some());
     }
 

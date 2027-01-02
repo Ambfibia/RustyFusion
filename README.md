@@ -10,6 +10,16 @@ RustyFusion is an open-source server emulator for Cartoon Network's MMO Fusionfa
 - **Reliability:** RustyFusion comes after years of writing, refactoring, and evaluating OpenFusion code. There were a handful of cut corners and bad design decisions made in the development of OF that this project aims to avoid. Some already implemented examples include the increased usage of high-level types, a proper logging system, strict error-handling, and stricter packet validation ("anti-cheat"). These changes should lead to a cleaner codebase with less bugs.
 - **Completeness:** OpenFusion is not technically complete in and of itself. There's a handful of features that remain unimplemented at the time of writing, such as channels, certain built-in commands, and NPC v. NPC combat. RustyFusion aims to close the gap on as many of these features as possible.
 
+## Actor data
+
+Deploy `tabledata/xdt.json` and the complete `tabledata/actors/` directory from the same
+revision. Rust reads typed actor, combat, service and vendor rows directly. Unity
+publishes its own prefab bindings. The data source, editing commands and identity
+rules are documented in [tabledata/authoring](tabledata/authoring/README.md).
+Run `python -B tabledata/authoring/xdt.py check`, `cargo check-all` and `cargo test-all`
+from this directory. Verify the client publication from FFOneUnity with
+`python Tools/Validation/check_tabledata.py`.
+
 ## What's Done and Left To Do (Roughly)
 - [x] Core login server functionality
   - [x] Client connection

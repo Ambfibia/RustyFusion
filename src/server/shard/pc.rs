@@ -238,6 +238,7 @@ pub async fn pc_enter(
     // ...and the contents afterwards, while the client is loading
     let player = state.get_player(pc_id)?;
     send_nano_book(clients.get_sender(), player, false);
+    player.send_unstable_state(client);
     if player.travel_vouchers.active() != 0 {
         player.send_travel_vouchers(client, -1, None);
     }

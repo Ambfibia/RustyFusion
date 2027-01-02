@@ -2,9 +2,11 @@
 This is a coverage inventory, not a default-pass semantic test.
 """
 from pathlib import Path
-import argparse, hashlib, json
+import argparse, hashlib, json, sys
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tabledata' / 'authoring'))
+import xdt as publication
 # Each entry is deliberate. Unresolved entries remain visible and counted.
 CONTRACTS = {
  1: ("Damage", "implemented", "skills::handle_skill_cast; native damage20"),
@@ -84,8 +86,9 @@ def audit(xdt):
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--output',type=Path,default=ROOT/'docs'/'skill-effect-coverage.json');args=parser.parse_args()
-    source=ROOT/'tabledata'/'xdt.json';rows=audit(json.loads(source.read_text(encoding='utf-8')))
+    source=ROOT/'tabledata'/'xdt.json';rows=audit(publication.read_document(source))
     report={'source':'tabledata/xdt.json','sha256':hashlib.sha256(source.read_bytes()).hexdigest(),
+      'actors':{name:hashlib.sha256((source.parent/name).read_bytes()).hexdigest() for name in publication.SPLIT_FILES},
       'scope':'Static data/dispatch inventory; implemented is a contract claim, not runtime acceptance. Persistent original VFX not yet globally accepted.',
       'unique_skills':len(rows),'types':len({r['type'] for r in rows}),
       'unresolved_skills':[r['id'] for r in rows if r['status']=='unresolved'],

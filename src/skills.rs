@@ -8,7 +8,7 @@ use rand::Rng;
 use crate::{
     chunk::InstanceID,
     defines::*,
-    entity::{Combatant, Entity as _, EntityID},
+    entity::{Combatant, DamageScale, Entity as _, EntityID, Player},
     enums::{
         BuffID, BuffType, CharType, CombatStyle, SkillTargetType, SkillType, TargetType,
         TimeBuffUpdate, WeaponTargetMode,
@@ -309,7 +309,7 @@ impl BuffStack {
                 self.changed = false;
                 updates.push(BuffUpdate::Added(
                     buff_id,
-                    self.get_dominant_type(),
+                    self.get_dominant_type(buff_id),
                     (&*self).into(),
                 ));
             }
@@ -319,7 +319,7 @@ impl BuffStack {
                 self.changed = false;
                 updates.push(BuffUpdate::Changed(
                     buff_id,
-                    self.get_dominant_type(),
+                    self.get_dominant_type(buff_id),
                     (&*self).into(),
                 ));
             }
@@ -391,11 +391,13 @@ impl BuffStack {
         self.buffs.iter().filter(|b| !b.is_expired()).map(|b| b.value).max().unwrap_or(0)
     }
 
-    fn get_dominant_type(&self) -> BuffType {
+    fn get_dominant_type(&self, buff_id: BuffID) -> BuffType {
         self.buffs
             .iter()
             .filter(|b| !b.is_expired())
-            .max_by_key(|b| b.value)
+            // The client knows the summoned Nano. Report the other source
+            // when a timed Finders Keepers overlaps a detector of equal power.
+            .max_by_key(|b| (b.value, buff_id == BuffID::MiniMapTreasure && b.ty == BuffType::Shiny))
             .map(|b| b.ty)
             .unwrap_or(BuffType::Nano)
     }
@@ -581,7 +583,7 @@ pub fn refresh_group_auras(state: &mut ShardServerState) {
         let Ok(caster) = state.get_player(caster_id) else { continue; };
         let Some(nano) = caster.get_active_nano() else { continue; };
         if nano.get_stamina() <= 0 { continue; }
-        let Some(skill) = nano.get_skill() else { continue; };
+        let Some(skill) = caster.active_nano_skill() else { continue; };
         if !skill.passive { continue; }
         let Some(buff_id) = skill.get_buff_id() else { continue; };
         if let Ok(own) = skill.make_buff_instance(BuffType::Nano, caster.get_nano_skill_level()) {
@@ -660,6 +662,7 @@ struct CasterInfo {
     char_type: CharType,
     level: i16,
     max_hp: i32,
+    damage_scale: Option<DamageScale>,
     /// Where a Recall skill sends people. Only players have one.
     recall: Option<(InstanceID, Position)>,
 }
@@ -699,6 +702,7 @@ pub fn do_basic_attack(
     }
 
     let attacker = state.get_combatant(attacker_id)?;
+    let damage_scale = attacker.as_any().downcast_ref::<Player>().and_then(Player::outgoing_damage_scale);
     let mut attacker_client = attacker.get_client();
 
     let (single_power, multi_power) = ctx
@@ -789,7 +793,7 @@ pub fn do_basic_attack(
             _ => (basic_attack, None),
         };
         let attack = attack.for_weapon(ctx.weapon, fourth_melee, broken);
-        let result = handle_basic_attack(attacker_id, target, &attack, difficulty);
+        let result = handle_basic_attack(attacker_id, target, &attack, difficulty, damage_scale);
         match target_id {
             EntityID::Player(_) => pc_attack_results.push(result),
             EntityID::NPC(id) => {
@@ -1007,12 +1011,20 @@ pub fn do_skill(
     // Unstable Power shares Recall's packed self-move result but picks a landing
     // inside the caster's current instance instead of consulting a saved beacon.
     const UNSTABLE_POWER: i16 = 287;
-    let recall = caster.as_any().downcast_ref::<crate::entity::Player>().and_then(|player| {
-        if skill.skill_type == SkillType::Recall &&
-            player.get_active_nano().and_then(|nano| nano.selected_skill) == Some(UNSTABLE_POWER) {
+    const SKYFALL: i16 = 288;
+    const SKYFALL_HEIGHT_CM: i32 = 15_000;
+    let player = caster.as_any().downcast_ref::<Player>();
+    let recall = player.and_then(|player| {
+        let power = player.active_nano_skill_id();
+        if skill.skill_type == SkillType::Recall && matches!(power, Some(UNSTABLE_POWER | SKYFALL)) {
             let instance = player.get_instance_id();
             crate::tabledata::tdata_get().unstable_destination(player.get_position(), instance.map_num)
-                .map(|point| (instance,point))
+                .map(|mut point| {
+                    if power == Some(SKYFALL) {
+                        point.z += SKYFALL_HEIGHT_CM;
+                    }
+                    (instance, point)
+                })
         } else {
             player.get_recall_point().map(|p| (p.instance_id,p.position))
         }
@@ -1030,6 +1042,7 @@ pub fn do_skill(
             char_type: caster.get_char_type(),
             level: caster.get_level(),
             max_hp: caster.get_max_hp(),
+            damage_scale: player.and_then(Player::outgoing_damage_scale),
             recall,
         },
     };
@@ -1216,13 +1229,14 @@ fn handle_basic_attack(
     to: &mut dyn Combatant,
     attack: &BasicAttack,
     difficulty: Option<i16>,
+    damage_scale: Option<DamageScale>,
 ) -> sAttackResult {
     let defense = to.get_defense();
     let defense_style = to.get_style();
     let difficulty = difficulty.unwrap_or_else(|| to.get_level());
     let rolls = DamageRolls::roll(attack.crit_chance);
     let (damage, crit) = calculate_damage(attack, defense, defense_style, difficulty, rolls);
-    let dealt = to.take_damage(damage, Some(from));
+    let dealt = deal_damage(from, to, damage, damage_scale);
 
     let mut hit_flag = HF_BIT_NORMAL as i8;
     if crit {
@@ -1241,6 +1255,14 @@ fn handle_basic_attack(
         iHP: to.get_hp(),
         iHitFlag: hit_flag,
     }
+}
+
+fn deal_damage(from: EntityID, to: &mut dyn Combatant, damage: i32, scale: Option<DamageScale>) -> i32 {
+    let adjusted = match (scale, to.get_id()) {
+        (Some(scale), EntityID::NPC(_)) => scale.apply(damage),
+        _ => damage,
+    };
+    to.take_damage(adjusted, Some(from))
 }
 
 fn handle_skill_cast(
@@ -1276,7 +1298,7 @@ fn handle_skill_cast(
                 f64::from(cast.caster.max_hp) / 1500.0
             };
             let damage = (f64::from(value_a) * scaling) as i32;
-            let dealt = to.take_damage(damage, Some(from));
+            let dealt = deal_damage(from, to, damage, cast.caster.damage_scale);
 
             (
                 Some(SkillResult::Damage(sSkillResult_Damage {
@@ -1341,7 +1363,7 @@ fn handle_skill_cast(
         // Type 30 has a 36-byte heal+damage trailer, not Damage's 20 bytes.
         SkillType::BloodSucking => {
             let heal = value_a;
-            let dealt = to.take_damage(heal * 2, Some(from));
+            let dealt = deal_damage(from, to, heal * 2, cast.caster.damage_scale);
             (Some(SkillResult::Leech(SkillResultLeech {
                 heal: sSkillResult_Heal_HP { eCT: cast.caster.char_type as i32,
                     iID: entity_id_to_raw(from), iHealHP: heal, iHP: 0 },

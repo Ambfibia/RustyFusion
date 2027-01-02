@@ -28,7 +28,9 @@ pub fn recall_register(pkt: Packet, client: &FFClient, state: &mut ShardServerSt
         )?;
         let player = state.get_player(pc_id)?;
         let npc = state.get_npc(request.iNPCID)?;
-        let carries_recall = (0..SIZEOF_NANO_CARRY_SLOT as usize)
+        let carries_recall = player.active_nano_skill().is_some_and(|skill|
+            matches!(skill.skill_type, SkillType::Recall | SkillType::RecallGroup))
+            || (0..SIZEOF_NANO_CARRY_SLOT as usize)
             .filter_map(|slot| player.get_equipped_nano_id(slot))
             .filter_map(|id| player.get_nano(id)?.get_skill())
             .any(|skill| matches!(skill.skill_type, SkillType::Recall | SkillType::RecallGroup));
@@ -118,7 +120,8 @@ pub fn nano_convert(pkt: Packet, client: &FFClient, state: &mut ShardServerState
                 style: request.style,
             },
         );
-        let update = active_nano_update(player, false);
+        player.send_unstable_state(client);
+        let update = player.active_nano_update(false);
         state.entity_map.for_each_around(EntityID::Player(pc_id), |peer| {
             peer.send_packet(P_FE2CL_NANO_ACTIVE, &update);
         });
@@ -146,9 +149,11 @@ pub fn nano_equip(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState
     }
 
     let player = state.get_player_mut(pc_id)?;
-    player.change_nano(pkt.iNanoSlotNum as usize, Some(pkt.iNanoID))?;
-
+    if player.get_nano(pkt.iNanoID).is_none() {
+        return Err(FFError::build(Severity::Warning, "Cannot equip a locked Nano".into()));
+    }
     let deactivate = player.get_active_nano_slot() == Some(pkt.iNanoSlotNum as usize);
+    player.change_nano(pkt.iNanoSlotNum as usize, Some(pkt.iNanoID))?;
     let resp = sP_FE2CL_REP_NANO_EQUIP_SUCC {
         iNanoID: pkt.iNanoID,
         iNanoSlotNum: pkt.iNanoSlotNum,
@@ -156,7 +161,6 @@ pub fn nano_equip(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState
     };
 
     if deactivate {
-        player.deactivate_nano();
         let bcast = sP_FE2CL_NANO_ACTIVE {
             iPC_ID: pc_id,
             Nano: None.into_proto(),
@@ -185,16 +189,14 @@ pub fn nano_unequip(
     let pkt: &sP_CL2FE_REQ_NANO_UNEQUIP = pkt.get()?;
 
     let player = state.get_player_mut(pc_id)?;
-    player.change_nano(pkt.iNanoSlotNum as usize, None)?;
-
     let deactivate = player.get_active_nano_slot() == Some(pkt.iNanoSlotNum as usize);
+    player.change_nano(pkt.iNanoSlotNum as usize, None)?;
     let resp = sP_FE2CL_REP_NANO_UNEQUIP_SUCC {
         iNanoSlotNum: pkt.iNanoSlotNum,
         bNanoDeactive: if deactivate { 1 } else { 0 },
     };
 
     if deactivate {
-        player.deactivate_nano();
         let bcast = sP_FE2CL_NANO_ACTIVE {
             iPC_ID: pc_id,
             Nano: None.into_proto(),
@@ -211,15 +213,6 @@ pub fn nano_unequip(
 
     client.send_packet(P_FE2CL_REP_NANO_UNEQUIP_SUCC, &resp);
     Ok(())
-}
-
-fn active_nano_update(player: &Player, buff_applied: bool) -> sP_FE2CL_NANO_ACTIVE {
-    sP_FE2CL_NANO_ACTIVE {
-        iPC_ID: player.get_player_id(),
-        Nano: player.get_active_nano().map(|n| n.presentation_entry()).unwrap_or_default(),
-        iConditionBitFlag: player.get_condition_bit_flag(),
-        eCSTB___Add: buff_applied as i32,
-    }
 }
 
 pub fn nano_active(pkt: Packet, clients: &ClientMap, state: &mut ShardServerState) -> FFResult<()> {
@@ -243,7 +236,9 @@ pub fn nano_active(pkt: Packet, clients: &ClientMap, state: &mut ShardServerStat
         eCSTB___Add: buff_applied as i32,
     };
 
-    let bcast = active_nano_update(player, buff_applied);
+    let bcast = player.active_nano_update(buff_applied);
+    client.send_packet(P_FE2CL_REP_NANO_ACTIVE_SUCC, &resp);
+    player.send_unstable_state(client);
 
     state
         .entity_map
@@ -251,7 +246,6 @@ pub fn nano_active(pkt: Packet, clients: &ClientMap, state: &mut ShardServerStat
             c.send_packet(P_FE2CL_NANO_ACTIVE, &bcast);
         });
 
-    client.send_packet(P_FE2CL_REP_NANO_ACTIVE_SUCC, &resp);
     Ok(())
 }
 

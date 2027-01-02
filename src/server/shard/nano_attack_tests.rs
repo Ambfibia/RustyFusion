@@ -535,6 +535,24 @@ fn check_published_nano_tunes(boosted: bool) {
             checked += 1;
             if skill.passive {
                 passive += 1;
+                if matches!(skill.skill_type, SkillType::Shapeshift | SkillType::WildOdds) {
+                    let roll = player.unstable_update().expect(&case);
+                    let effective = player.active_nano_skill().expect(&case);
+                    let cost = if effective.passive { effective.costs[level] / 5 } else { 0 };
+                    assert_eq!(roll.skill, i32::from(player.active_nano_skill_id().unwrap()));
+                    if let Some(buff) = effective.get_buff_id().filter(|_| effective.passive) {
+                        assert!(player.has_buff(buff, Some(BuffType::Nano)), "{case}");
+                    }
+                    Player::tick(&mut state, 1, &std::time::SystemTime::now());
+                    assert_eq!(stamina(&state), 150 - (1 + cost), "{case}");
+                    let player = state.get_player_mut(1).unwrap();
+                    player.deactivate_nano();
+                    assert!(player.unstable_update().is_none(), "{case}");
+                    if let Some(buff) = effective.get_buff_id().filter(|_| effective.passive) {
+                        assert!(!player.has_buff(buff, Some(BuffType::Nano)), "{case}");
+                    }
+                    continue;
+                }
                 let buff = skill.get_buff_id().expect(&case);
                 assert!(player.has_buff(buff, Some(BuffType::Nano)), "{case}");
                 if buff == BuffID::UpStealth {
@@ -647,8 +665,104 @@ fn check_published_nano_tunes(boosted: bool) {
             }
         }
     }
-    assert_eq!(checked, 204);
-    assert_eq!(passive, 89);
+    assert_eq!(checked, 207);
+    assert_eq!(passive, 91);
+}
+
+#[test]
+fn skyfall_uses_a_checked_landing_with_150_metres_of_clearance() {
+    let (mut state, clients, _) = fixture(69, 288);
+    let sender = ClientMap::new(1, &clients);
+    for map in [0, 75] {
+        let player = state.get_player_mut(1).unwrap();
+        let instance = crate::chunk::InstanceID {
+            channel_num: 1, map_num: map, instance_num: (map != 0).then_some(100),
+        };
+        player.set_instance_id(instance);
+        let nano = player.get_active_nano_mut().unwrap();
+        nano.set_stamina(150);
+        nano.start_skill_cooldown(std::time::Duration::ZERO);
+        nano_skill_use(request(&[]), &sender, &mut state).unwrap();
+        let player = state.get_player(1).unwrap();
+        assert_eq!(player.instance_id, instance);
+        let mut floor = player.get_position();
+        floor.z -= 15_000;
+        assert!(crate::tabledata::tdata_get().landing_samples(map).contains(&floor));
+        assert_eq!(stamina(&state), 70);
+        assert!(nano_skill_use(request(&[]), &sender, &mut state).is_err());
+        assert_eq!(stamina(&state), 70);
+    }
+}
+
+#[test]
+fn unstable_nano_owner_and_peer_receive_distinct_wire_identities() {
+    use std::time::{Duration, Instant};
+    use crate::tabledata::tdata_get;
+
+    fn packets(rx: &mut Rx) -> Vec<Packet> {
+        std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|msg| match msg {
+            ClientMessage::SendPacket(p) => Some(p),
+            _ => None,
+        }).collect()
+    }
+
+    for power in [289, 290] {
+        let (mut state, clients, mut owner) = fixture(69, power);
+        state.get_player_mut(1).unwrap().deactivate_nano();
+        let (peer, _, mut observer) = connected_player(2);
+        let chunk = peer.get_chunk_coords();
+        state.entity_map.track(Box::new(peer), TickMode::Always);
+        for id in [1, 2] {
+            state.entity_map.update(EntityID::Player(id), Some(chunk), false);
+        }
+        packets(&mut owner);
+        packets(&mut observer);
+        let sender = ClientMap::new(1, &clients);
+        let req = Packet::new(P_CL2FE_REQ_NANO_ACTIVE, &sP_CL2FE_REQ_NANO_ACTIVE {
+            iNanoSlotNum: 0, ..Default::default()
+        }).unwrap();
+        super::nano::nano_active(req, &sender, &mut state).unwrap();
+        let now = Instant::now();
+        let frames = packets(&mut owner);
+        assert_eq!(frames[0].id(), P_FE2CL_REP_NANO_ACTIVE_SUCC);
+        assert_eq!(frames[1].id(), P_FE2CL_UNSTABLE_NANO);
+        let roll = *frames[1].get::<UnstableNanoUpdate>().unwrap();
+        let payload = [roll.form, roll.skill, roll.style, roll.player_hp, roll.player_damage,
+            roll.enemy_hp, roll.enemy_damage].into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>();
+        assert_eq!(&frames[1].read_bytes()[4..], payload);
+        let player = state.get_player(1).unwrap();
+        assert_eq!(roll.style, Combatant::get_style(player).unwrap() as i32);
+        let owned = player.nano_data.as_full_book(70)[69];
+        assert_eq!((owned.iID, owned.iSkillID), (69, power));
+        assert_eq!(player.nano_data.as_carried()[0].iSkillID, power);
+        let seen = packets(&mut observer);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].id(), P_FE2CL_NANO_ACTIVE);
+        let visible = seen[0].get::<sP_FE2CL_NANO_ACTIVE>().unwrap().Nano;
+        assert_eq!((visible.iID, visible.iSkillID), (roll.form as i16, roll.skill as i16));
+        assert_eq!(visible.iStamina >> 8, roll.style as i16 + 1);
+        let stats = [roll.player_hp, roll.player_damage, roll.enemy_hp, roll.enemy_damage];
+        if power == 289 {
+            assert!((1..=68).contains(&roll.form));
+            let source = tdata_get().get_nano_stats(visible.iID).unwrap();
+            assert!(source.skills.contains(&{visible.iSkillID}));
+            assert_eq!(stats, [100; 4]);
+        } else {
+            assert_eq!((roll.form, roll.skill), (69, 290));
+            assert!(stats.iter().all(|percent| (10..=200).contains(percent)));
+        }
+        Player::tick_unstable(&mut state, 1, now + Duration::from_secs(9));
+        assert!(packets(&mut owner).is_empty());
+        Player::tick_unstable(&mut state, 1, now + Duration::from_secs(10));
+        let changed = packets(&mut owner);
+        assert_eq!(changed[0].id(), P_FE2CL_UNSTABLE_NANO);
+        assert_eq!(packets(&mut observer).len(), usize::from(power == 289));
+        let player = state.get_player_mut(1).unwrap();
+        player.change_nano(0, None).unwrap();
+        assert!(player.unstable_update().is_none());
+        Player::tick_unstable(&mut state, 1, now + Duration::from_secs(20));
+        assert!(packets(&mut owner).is_empty());
+    }
 }
 
 #[test]
