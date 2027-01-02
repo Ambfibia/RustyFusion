@@ -223,20 +223,16 @@ fn every_placed_bundled_npc_route_advances_without_a_watcher() {
 }
 
 #[test]
-fn orchid_bay_pickup_and_chowder_follow_their_placed_routes() {
+fn orchid_bay_pickup_follows_its_placed_route() {
     tdata_init().unwrap();
     let _ = scripting_init();
     let mut state = ShardServerState::default();
     // The local actor IDs depend on spawn order. Use the placement IDs from paths.json.
-    let placed = |authored_id, ty| {
-        state.entity_map.get_tickable_ids().find_map(|id| match id {
-            EntityID::NPC(id) if state.get_npc(id).is_ok_and(|npc|
-                npc.authored_id == Some(authored_id) && npc.ty == ty) => Some(id),
-            _ => None,
-        }).expect("placed NPC must have an active route")
-    };
-    let pickup = placed(140, 2923);
-    let chowder = placed(41028, 3148);
+    let pickup = state.entity_map.get_tickable_ids().find_map(|id| match id {
+        EntityID::NPC(id) if state.get_npc(id).is_ok_and(|npc|
+            npc.authored_id == Some(140) && npc.ty == 2923) => Some(id),
+        _ => None,
+    }).expect("placed pickup must have an active route");
     let mut by_slope = add_player(&mut state, 2, Position::new(219346, 121200, -5407), false);
     let mut downhill = false;
     let mut uphill = false;
@@ -263,28 +259,22 @@ fn orchid_bay_pickup_and_chowder_follow_their_placed_routes() {
         }
     }
     assert!(uphill, "pickup must return to the flat road");
+}
 
-    let npc = state.get_npc(chowder).unwrap();
-    let origin = npc.spawn_position;
-    let first_stop = npc.path.as_ref().unwrap().get_target_pos();
-    let mut watcher = add_player(&mut state, PC_ID, origin, false);
-    let mut away = false;
-    let mut back = false;
-    for _ in 0..15 * crate::defines::SHARD_TICKS_PER_SECOND {
-        tick(&mut state, chowder);
-        let pos = state.get_npc(chowder).unwrap().get_position();
-        assert!(pos.distance_to(&origin) < crate::defines::RANGE_INTERACT);
-        away |= pos.distance_to(&origin) > 200;
-        back |= away && pos == first_stop;
-    }
-    assert!(back, "Chowder must walk out and return to his quest location");
-    let packets = drain(&mut watcher);
-    let moves = only(&packets, P_FE2CL_NPC_MOVE);
-    assert!(!moves.is_empty());
-    for packet in moves {
-        let movement = PacketReader::new(packet).get_struct::<sP_FE2CL_NPC_MOVE>().unwrap();
-        assert_eq!({ movement.iNPC_ID }, chowder);
-        assert_eq!({ movement.iMoveStyle }, 0, "Chowder must use Walk");
+#[test]
+fn chowder_and_schnitzel_stay_on_the_town_square() {
+    tdata_init().unwrap();
+    let state = ShardServerState::default();
+    // Authored IDs are the placement keys plus one, independent of channel and spawn order.
+    for (authored_id, ty, x, y) in [(41028, 3148, 390400, 359200), (40009, 3123, 390000, 359600)] {
+        let npc = state.entity_map.get_all_ids().find_map(|id| match id {
+            EntityID::NPC(id) => state.get_npc(id).ok().filter(|npc| npc.authored_id == Some(authored_id)),
+            _ => None,
+        }).expect("missing town square NPC");
+        assert_eq!(npc.ty, ty);
+        assert_eq!(npc.get_position(), Position::new(x, y, -5690));
+        assert!(npc.authored_path.is_none() && npc.path.is_none());
+        assert!(!state.entity_map.get_tickable_ids().any(|id| id == EntityID::NPC(npc.id)));
     }
 }
 

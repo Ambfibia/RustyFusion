@@ -221,6 +221,7 @@ pub fn handle_packet<'a>(
             P_CL2FE_REQ_SHINY_SUMMON => gm::gm_shiny_summon(pkt, &clients, state),
             //
             P_CL2FE_REQ_SHINY_PICKUP => egg::shiny_pickup(pkt, &clients, state),
+            P_CL2FE_FINDERS_FLOOR => egg::finders_floor(pkt, &clients, state),
             //
             P_CL2FE_REQ_NPC_INTERACTION => npc::npc_interaction(pkt, clients.get_sender(), state),
             P_CL2FE_REQ_AMBIENT_BARK => npc::ambient_bark(pkt,clients.get_sender(),state),

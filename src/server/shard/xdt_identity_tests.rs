@@ -62,7 +62,7 @@ fn next_reply(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMessage>) -> P
 
 #[test]
 fn summon_accepts_barber_3470_and_rejects_unknown_type() {
-    let (mut state, clients, _rx) = fixture();
+    let (mut state, clients, mut rx) = fixture();
     let summon = |ty: i32| {
         Packet::new(
             P_CL2FE_REQ_NPC_SUMMON,
@@ -78,6 +78,12 @@ fn summon_accepts_barber_3470_and_rejects_unknown_type() {
     let npc_ids: Vec<i32> = state.entity_map.get_npc_ids().collect();
     assert_eq!(npc_ids.len(), 1);
     assert_eq!(state.get_npc(npc_ids[0]).unwrap().ty, 3470);
+    state.get_npc(npc_ids[0]).unwrap().send_settings(&clients[&1], false);
+    let settings = next_reply(&mut rx);
+    assert_eq!(settings.id(), P_FE2CL_NPC_EDITOR_SETTINGS);
+    let wire = *settings.get::<NpcEditorSettings>().unwrap();
+    assert_eq!((wire.id, wire.flags & 16), (npc_ids[0], 16));
+    assert_eq!(std::mem::size_of::<NpcEditorSettings>(), 12);
 
     let e = gm_npc_summon(summon(i32::MAX), &ClientMap::new(1, &clients), &mut state).unwrap_err();
     assert_eq!(e.get_msg(), "NPC stats for type 2147483647 don't exist");

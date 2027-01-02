@@ -14,7 +14,7 @@ use crate::{
     chunk::{world_pos_to_chunk_pos, ChunkCoords, EntityMap, InstanceID},
     config::config_get,
     defines::*,
-    entity::{Egg, EntityID, NPC},
+    entity::{npc_id::{SpawnId, MEMBERS}, Egg, EntityID, NPC},
     enums::*,
     error::{log, log_error, log_if_failed, FFError, FFResult, Severity},
     item::{CrocPotData, Item, ItemStats, Reward, VendorData, VendorItem},
@@ -119,6 +119,19 @@ struct NPCSpawnData {
     followers: Vec<FollowerData>,
 }
 
+impl NPCSpawnData {
+    fn spawn_id(&self) -> Option<SpawnId> {
+        let key = u32::try_from(self.source_key).ok()?;
+        if self.placement_id.is_some() {
+            SpawnId::npc(key)
+        } else if self.group_id.is_some() {
+            SpawnId::group(key)
+        } else {
+            SpawnId::mob(key)
+        }
+    }
+}
+
 #[derive(Debug)]
 struct EggSpawnData {
     egg_type: i32,
@@ -128,6 +141,7 @@ struct EggSpawnData {
 
 #[derive(Debug)]
 struct FollowerData {
+    slot: u32,
     npc_type: i32,
     offset: Position,
 }
@@ -685,11 +699,16 @@ impl TableData {
         spawn_data: &NPCSpawnData,
         entity_map: &mut EntityMap,
         channel_num: u8,
+        spawn_id: Option<SpawnId>,
     ) -> Vec<NPC> {
         let dat = spawn_data;
         let mut npcs = Vec::new();
+        let mut member_id = |slot| match spawn_id {
+            Some(id) => id.network(channel_num, slot),
+            None => entity_map.gen_next_npc_id(),
+        };
         let mut npc = match NPC::new(
-            entity_map.gen_next_npc_id(),
+            member_id(0),
             dat.npc_type,
             Position {
                 x: dat.pos.x,
@@ -720,7 +739,7 @@ impl TableData {
         npc.scale=dat.scale;
 
         for follower_data in &dat.followers {
-            let id = entity_map.gen_next_npc_id();
+            let id = member_id(follower_data.slot);
             let mut follower = match NPC::new(
                 id,
                 follower_data.npc_type,
@@ -756,7 +775,8 @@ impl TableData {
     pub fn make_all_npcs(&self, entity_map: &mut EntityMap, channel_num: u8) -> Vec<NPC> {
         let mut npcs = Vec::new();
         for dat in &self.npcs {
-            let mut spawned = Self::make_npcs_from_spawn_data(dat, entity_map, channel_num);
+            let id = dat.spawn_id().expect("validated NPC placement");
+            let mut spawned = Self::make_npcs_from_spawn_data(dat, entity_map, channel_num, Some(id));
             if let Some(path) = dat.path_id.and_then(|id| self.path_data.npc_routes.get(&id)).or_else(|| dat.placement_id
                 .and_then(|id| self.path_data.npc_placement_paths.get(&id))
             )
@@ -808,9 +828,10 @@ impl TableData {
         rows
     }
 
-    pub(crate) fn make_editor_group(&self, map: &mut EntityMap, channel: u8, ty: i32, group: i32) -> Vec<NPC> {
+    pub(crate) fn make_editor_group(&self, map: &mut EntityMap, channel: u8, ty: i32, group: i32,
+        spawn_id: Option<SpawnId>) -> Vec<NPC> {
         if group >= 0 {
-            return self.make_group_npcs(map, channel, group);
+            return self.spawn_group(map, channel, group, spawn_id);
         }
         let trio = [ty; 3];
         let members = if group == -2 {
@@ -826,10 +847,10 @@ impl TableData {
             source_key: group, hidden: false, map_icon: None, interactable: true,
             scale: 1., path_id: None, placement_id: None, group_id: None, npc_type: ty,
             pos: Position::default(), angle: 0, map_num: None,
-            followers: members[1..].iter().zip(offsets).map(|(&npc_type, (x, y))|
-                FollowerData { npc_type, offset: Position::new(x, y, 0) }).collect(),
+            followers: members[1..].iter().zip(offsets).enumerate().map(|(i, (&npc_type, (x, y)))|
+                FollowerData { slot: i as u32 + 1, npc_type, offset: Position::new(x, y, 0) }).collect(),
         };
-        Self::make_npcs_from_spawn_data(&data, map, channel)
+        Self::make_npcs_from_spawn_data(&data, map, channel, spawn_id)
     }
 
     pub fn make_group_npcs(
@@ -837,6 +858,17 @@ impl TableData {
         entity_map: &mut EntityMap,
         channel_num: u8,
         group_id: i32,
+    ) -> Vec<NPC> {
+        // A GM can summon the same template repeatedly alongside its original.
+        self.spawn_group(entity_map, channel_num, group_id, None)
+    }
+
+    fn spawn_group(
+        &self,
+        entity_map: &mut EntityMap,
+        channel_num: u8,
+        group_id: i32,
+        spawn_id: Option<SpawnId>,
     ) -> Vec<NPC> {
         let mut npcs = Vec::new();
         for dat in &self.npcs {
@@ -846,6 +878,7 @@ impl TableData {
                     dat,
                     entity_map,
                     channel_num,
+                    spawn_id,
                 );
                 if let Some(path)=dat.path_id.and_then(|id|self.path_data.npc_routes.get(&id)) {
                     if let Some(npc)=spawned.last_mut(){npc.authored_path=Some(path.clone());npc.path=Some(path.clone());}
@@ -1249,6 +1282,10 @@ impl TableData {
         self.unstable_landings.get(&map)?.iter().copied()
             .filter(|point| *point != Position::default() && point.distance_to(&current) >= 150)
             .choose(&mut thread_rng())
+    }
+
+    pub(crate) fn landing_samples(&self, map: u32) -> &[Position] {
+        self.unstable_landings.get(&map).map(Vec::as_slice).unwrap_or_default()
     }
 
     pub fn get_nearest_respawn_point(&self, pos: Position, map_num: u32) -> Option<Position> {
@@ -2579,6 +2616,7 @@ fn load_npcs() -> Result<Vec<NPCSpawnData>, String> {
     ) -> Result<Vec<NPCSpawnData>, String> {
         #[derive(Deserialize)]
         struct FollowerDataEntry {
+            iGroupSlot: Option<u32>,
             iNPCType: i32,
             #[serde(deserialize_with = "deserialize_spawn_integer")]
             iOffsetX: i32,
@@ -2614,7 +2652,30 @@ fn load_npcs() -> Result<Vec<NPCSpawnData>, String> {
             let npc_data_entry: NPCSpawnDataEntry = serde_json::from_value(v.clone())
                 .map_err(|e| format!("Malformed NPC data entry: {}", e))?;
             let key: i32 = k.parse().map_err(|e| format!("Malformed NPC key: {}", e))?;
+            if &key.to_string() != k {
+                return Err(format!("Non-canonical NPC placement key {k}"));
+            }
             if !npc_data_entry.fScale.is_finite() || !(0.01..=100.).contains(&npc_data_entry.fScale) {return Err(format!("Invalid NPC scale at {key}"));}
+            let members = npc_data_entry.aFollowers.unwrap_or_default();
+            if !members.is_empty() && !is_group || members.len() >= MEMBERS as usize {
+                return Err(format!("Invalid follower count at placement {key}"));
+            }
+            // Legacy tables used array order. Explicit slots survive moving or
+            // deleting another member even when their NPC types are identical.
+            let mut used = [false; MEMBERS as usize];
+            let mut followers = Vec::with_capacity(members.len());
+            for (index, member) in members.into_iter().enumerate() {
+                let slot = member.iGroupSlot.unwrap_or(index as u32 + 1);
+                if !(1..MEMBERS).contains(&slot) || used[slot as usize] {
+                    return Err(format!("Invalid or duplicate follower slot {slot} in group {key}"));
+                }
+                used[slot as usize] = true;
+                followers.push(FollowerData {
+                    slot,
+                    npc_type: member.iNPCType,
+                    offset: Position::new(member.iOffsetX, member.iOffsetY, 0),
+                });
+            }
             let npc_data_entry = NPCSpawnData {
                 source_key: key,
                 hidden: npc_data_entry.bHidden,
@@ -2632,22 +2693,11 @@ fn load_npcs() -> Result<Vec<NPCSpawnData>, String> {
                 },
                 angle: npc_data_entry.iAngle,
                 map_num: npc_data_entry.iMapNum,
-                followers: if let Some(followers) = npc_data_entry.aFollowers {
-                    followers
-                        .into_iter()
-                        .map(|f| FollowerData {
-                            npc_type: f.iNPCType,
-                            offset: Position {
-                                x: f.iOffsetX,
-                                y: f.iOffsetY,
-                                z: 0,
-                            },
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                },
+                followers,
             };
+            if npc_data_entry.spawn_id().is_none() {
+                return Err(format!("NPC placement key outside the network ID range: {key}"));
+            }
             npc_data.push(npc_data_entry);
         }
         Ok(npc_data)
@@ -3800,6 +3850,70 @@ mod tests {
             assert_ne!(pos, *stop);
         }
         assert_eq!(peak, 2000);
+    }
+
+    #[test]
+    fn permanent_ids_do_not_depend_on_table_order_other_spawns_or_summons() {
+        tdata_init().unwrap();
+        let mut data = TableData::load().unwrap();
+        let mut map = EntityMap::default();
+        let snapshot = |data: &TableData, map: &mut EntityMap, channel| {
+            let mut rows = HashMap::new();
+            for npc in data.make_all_npcs(map, channel) {
+                let identity = (npc.ty, npc.spawn_position, npc.authored_id, npc.tight_follow);
+                assert!(rows.insert(npc.id, identity).is_none(), "duplicate ID {}", npc.id);
+            }
+            rows
+        };
+        let first = snapshot(&data, &mut map, 1);
+        let second = snapshot(&data, &mut map, 2);
+        assert!(first.keys().all(|id| !second.contains_key(id)));
+        for (&id, &(_, _, authored, _)) in &first {
+            if let Some(placement) = authored {
+                assert_eq!(id, placement);
+            }
+        }
+
+        let group = data.npcs.iter_mut().find(|row| row.followers.len() >= 2).unwrap();
+        let group_id = group.group_id.unwrap();
+        let removed_slot = group.followers.remove(0).slot;
+        group.followers.reverse();
+        let group_address = group.spawn_id().unwrap();
+        let index = data.npcs.iter().position(|row| row.placement_id.is_some() && row.npc_type > 0).unwrap();
+        let removed = data.npcs.remove(index);
+        let mut added = load_npcs().unwrap().remove(index);
+        added.source_key = 900_000;
+        added.placement_id = Some(added.source_key);
+        data.npcs.push(added);
+        data.npcs.reverse();
+
+        for (channel, mut original) in [(2, second), (1, first)] {
+            let copy = data.make_group_npcs(&mut map, channel, group_id);
+            assert!(!copy.is_empty());
+            assert!(copy.iter().all(|n| n.id as u32 >= crate::entity::npc_id::FIRST_TRANSIENT));
+            let mut updated = snapshot(&data, &mut map, channel);
+            assert!(original.remove(&removed.spawn_id().unwrap().network(channel, 0)).is_some());
+            assert!(original.remove(&group_address.network(channel, removed_slot)).is_some());
+            let new_id = SpawnId::npc(900_000).unwrap().network(channel, 0);
+            assert_eq!(updated.remove(&new_id).unwrap().2, Some(900_001));
+            assert_eq!(updated, original);
+        }
+    }
+
+    #[test]
+    fn permanent_ids_are_unique_on_every_channel() {
+        let data = tdata_init().unwrap();
+        let mut ids = HashSet::new();
+        for channel in 1..=MAX_NUM_CHANNELS as u8 {
+            for row in &data.npcs {
+                let id = row.spawn_id().unwrap();
+                for slot in std::iter::once(0).chain(row.followers.iter().map(|f| f.slot)) {
+                    let value = id.network(channel, slot);
+                    assert!(value > 0 && (value as u32) < crate::entity::npc_id::FIRST_TRANSIENT);
+                    assert!(ids.insert(value), "duplicate ID {value} on channel {channel}");
+                }
+            }
+        }
     }
 
     #[test]

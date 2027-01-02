@@ -390,7 +390,11 @@ pub fn task_stop(pkt: Packet, client: &FFClient, state: &mut ShardServerState) -
 
     let task_def = tdata_get().get_task_definition(pkt.iTaskNum)?;
     let mission_def = tdata_get().get_mission_definition(task_def.mission_id)?;
-    if mission_def.mission_type == MissionType::Nano {
+    if mission_def.mission_type == MissionType::Nano && player.perms as u32 > CN_ACCOUNT_LEVEL__DEVELOPER {
+        client.send_packet(
+            P_FE2CL_REP_PC_TASK_STOP_FAIL,
+            &sP_FE2CL_REP_PC_TASK_STOP_FAIL { iErrorCode: 1 },
+        );
         return Err(FFError::build(
             Severity::Warning,
             "Tried to delete a nano mission".to_string(),
@@ -857,4 +861,36 @@ pub fn set_current_mission_id(
 
         client.send_packet(P_FE2CL_REP_PC_SET_CURRENT_MISSION_ID, &resp);
     })
+}
+
+#[test]
+fn only_admin_can_abandon_an_active_nano_mission() {
+    use crate::net::ClientMessage;
+
+    let (mut state, clients, mut rx) = super::xdt_identity_tests::fixture();
+    let client = &clients[&1];
+    let mission = tdata_get().get_mission_definition(504).unwrap();
+    let task = tdata_get().get_task_definition(mission.first_task_id).unwrap();
+    let player = state.get_player_mut(1).unwrap();
+    let level = player.get_level();
+    let fm = player.get_fusion_matter();
+    assert!(player.mission_journal.start_editor_task(task.into(), level).unwrap());
+    player.mission_journal.set_active_mission_id(mission.mission_id).unwrap();
+    let request = || Packet::new(
+        P_CL2FE_REQ_PC_TASK_STOP,
+        &sP_CL2FE_REQ_PC_TASK_STOP { iTaskNum: mission.first_task_id },
+    ).unwrap();
+
+    player.perms = CN_ACCOUNT_LEVEL__DEVELOPER as i16 + 1;
+    assert!(task_stop(request(), client, &mut state).is_err());
+    assert!(matches!(rx.try_recv(), Ok(ClientMessage::SendPacket(p)) if p.id() == P_FE2CL_REP_PC_TASK_STOP_FAIL));
+    let player = state.get_player_mut(1).unwrap();
+    assert_eq!(player.mission_journal.get_current_tasks().len(), 1);
+    player.perms = CN_ACCOUNT_LEVEL__DEVELOPER as i16;
+    task_stop(request(), client, &mut state).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(ClientMessage::SendPacket(p)) if p.id() == P_FE2CL_REP_PC_TASK_STOP_SUCC));
+    let player = state.get_player(1).unwrap();
+    assert!(player.mission_journal.get_current_tasks().is_empty());
+    assert!(!player.mission_journal.is_mission_completed(mission.mission_id).unwrap());
+    assert_eq!((player.get_level(), player.get_fusion_matter()), (level, fm));
 }

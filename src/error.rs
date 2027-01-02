@@ -433,5 +433,8 @@ pub mod codes {
     pub enum BuddyWarpErr {
         CantWarpToLocation = 3,
         RechargeNotComplete = 6,
+        DifferentTimeline = 7,
+        DifferentInstance = 8,
+        Unavailable = 9,
     }
 }

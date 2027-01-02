@@ -178,6 +178,22 @@ impl SqliteDatabase {
         if !has_player_only {
             Self::exec_in(&tx, "migrate_player_only", &[])?;
         }
+        let has_vouchers: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('Players') WHERE lower(name) = 'travelvouchers')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_vouchers {
+            Self::exec_in(&tx, "migrate_travel_vouchers", &[])?;
+        }
+        let has_achievements: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('Players') WHERE lower(name) = 'achievements')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_achievements {
+            Self::exec_in(&tx, "migrate_achievements", &[])?;
+        }
         let has_style: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info('Nanos') WHERE lower(name) = 'styleoverride')",
             [],
@@ -406,6 +422,8 @@ impl SqliteDatabase {
                 &tip_bytes.as_slice(),
                 &quest_bytes.as_slice(),
                 &Int::from(player.get_guide_count()),
+                &player.travel_vouchers.saved(),
+                &player.achievements.saved(),
             ],
         )?;
 
@@ -594,6 +612,8 @@ impl SqliteDatabase {
 
         let guide: PlayerGuide = (row.get::<Int>("Mentor") as i16).try_into()?;
         player.restore_guide(guide, row.try_get("MentorCount")?)?;
+        player.travel_vouchers.restore(row.try_get("TravelVouchers")?)?;
+        player.achievements.restore(row.try_get("Achievements")?)?;
 
         let skyway_bytes: Vec<u8> = row.get("SkywayLocationFlag");
         player.flags.skyway_flags =
@@ -1355,9 +1375,15 @@ mod test {
         };
         assert_eq!(restriction(&conn), 0);
         assert_eq!(conn.query_row("SELECT StyleOverride FROM Nanos", [], |row| row.get::<_, i32>(0)).unwrap(), -1);
-        conn.execute("UPDATE Players SET PlayerOnly = 1", []).unwrap();
+        let counters = |db: &Connection| -> String {
+            db.query_row("SELECT Achievements FROM Players WHERE PlayerID = 123", [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(counters(&conn), "{}");
+        let saved = r#"{"565589c75b7b4ee1ae1ca7571d95be11":2}"#;
+        conn.execute("UPDATE Players SET PlayerOnly = 1, Achievements = ?1", [saved]).unwrap();
         SqliteDatabase::migrate_player_columns(&mut conn).unwrap();
         assert_eq!(restriction(&conn), 1);
+        assert_eq!(counters(&conn), saved);
     }
 
     #[test]
@@ -1368,6 +1394,7 @@ mod test {
             matches!(
                 name,
                 "create_tables.sql" | "reset_db.sql" | "migrate_mentor_count.sql" | "migrate_player_only.sql" | "migrate_nano_style.sql"
+                    | "migrate_travel_vouchers.sql" | "migrate_achievements.sql"
             )
         };
 

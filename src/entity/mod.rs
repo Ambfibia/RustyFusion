@@ -21,6 +21,7 @@ pub use egg::*;
 
 mod npc;
 pub use npc::*;
+pub(crate) mod npc_id;
 
 mod player;
 pub use player::*;
